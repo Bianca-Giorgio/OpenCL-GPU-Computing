@@ -1,0 +1,1464 @@
+uint xorshift(uint x) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return x;
+}
+// Genera i vertici di destinazione del grafo in modo pseudo-casuale
+kernel void initGrafoRandom(global uint* restrict matDestVertex, global uint* restrict matVert,
+                            global uint* restrict counterOpGlobal, local uint* countEdge, const uint seed,
+                            const uint numVertices, const uint numColsMatVert){
+
+    const int lid = get_local_id(0);
+    // Indice riga della matrice 
+    const int i = get_group_id(0);
+    const int lws = get_local_size(0);
+    // Offset inizio della riga i-esima della matrice
+    const uint rowOffsetMatVert = i * numColsMatVert;
+    uint counter = 0;
+    if(lid == 0) countEdge[0] = 0;
+    // A ogni colonna j-esima viene assegnato il valore j
+    for(int j = lid; j < numVertices; j += lws){
+        matVert[rowOffsetMatVert + j] = j;
+    }
+    
+    uint state = (seed << 10) + (lid << 10) + (i << 20);
+    barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
+    // Si ripete fino a quando non sono stati generati numVertices destinazioni per il vertice sorgente i-esimo
+    while(countEdge[0] < numVertices){
+        
+        barrier(CLK_LOCAL_MEM_FENCE);
+        
+        state = xorshift(state);
+        // Il valore generato viene convertito nel range (0, numVertices - 1)
+        ushort destVertex = (ushort)(((ulong)state * numVertices) >> 32);
+        uint oldVal = atomic_xchg(&matVert[rowOffsetMatVert + destVertex], UINT_MAX);
+        // Si testa se il vertice di destinazione non è ancora stato usato
+        if(oldVal != UINT_MAX){
+            // Incrementa il numero degli archi generati e inserisce il nuovo vertice di destinazione
+            uint index = atomic_add(&countEdge[0], 1);
+            matDestVertex[rowOffsetMatVert + index] = destVertex;
+        }
+        if(lid == 0) counter += 2;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if(lid == 0) counterOpGlobal[i] = counter;
+}
+// Genera un grafo in modo deterministico
+kernel void initGrafoLista(global ushort* restrict destVertexIn, global ushort* restrict edgeWeightIn, 
+                           global uint* restrict edgeOffsetIn, global uint* restrict edgeOffsetOut, const uint numVertices,
+                           const uint numEdges, const uint seed, int numEdgesPerVertex, int extraEdgesZoneEnd,
+                           int numEdgesExtra){ 
+
+    const int id = get_global_id(0);
+    if(id >= numEdges){
+        if(id < numVertices) edgeOffsetIn[id] = numEdges;
+        return;
+    }
+
+    /* Per i work-item che rappresentano il vertice sorgente i-esimo e hanno un arco extra i vertici precedenti non hanno un
+    arco in più  */
+    
+    if(id < extraEdgesZoneEnd){
+        
+        numEdgesPerVertex++;
+        extraEdgesZoneEnd = 0;
+        numEdgesExtra = 0;
+
+    }
+
+    /* Esclude gli archi aggiuntivi dei primi vertici per ricavare il vertice sorgente, l'indice locale dell'arco per quel 
+    vertice e il corrispondente vertice di destinazione */
+    
+    const int srcVertex          = ((id - extraEdgesZoneEnd) / numEdgesPerVertex) + numEdgesExtra;
+    const int srcVertexEdgeIndex = id - numEdgesPerVertex * srcVertex - numEdgesExtra;
+    ushort destVertex            = srcVertex + 1 + srcVertexEdgeIndex;
+    
+    /* Ogni work-item che rappresenta il primo arco per il vertice sorgente scrive sull'offset il suo id che rappresenta 
+    id-esimo arco, mentre il primo work item scrive anche l'ultimo valore dell'offset che corrisponde al numero di archi */
+
+    if(srcVertexEdgeIndex == 0) edgeOffsetIn[srcVertex] = id;
+    if(id == 0) edgeOffsetIn[numVertices] = numEdges;
+    if(destVertex >= numVertices) destVertex -= numVertices; 
+
+    uint state       = (seed << 10) + (id << 10);
+    state            = xorshift(state);
+    destVertexIn[id] = destVertex;
+    edgeWeightIn[id] = (ushort)(((ulong)state * 20) >> 32) + 1;
+    atomic_add(&edgeOffsetOut[(destVertex >> 5) + 1], 1);
+}
+/* Analoga a initGrafoLista per quanto riguarda la generazione del grafo, ma utilizza un unico array ushort2 invece di due
+array separati e un solo array di offset, utilizzato anche per la verifica */
+kernel void initGrafoLista2(global ushort2* restrict arraydestVertexEdgeWeight, global uint* restrict arrayEdgeOffset, 
+                            const uint numVertices, const uint numEdges, const uint seed, int numEdgesPerVertex,
+                            int extraEdgesZoneEnd, int numEdgesExtra){ 
+    
+    const int id = get_global_id(0);
+
+    if(id >= numEdges){
+        if(id < numVertices) arrayEdgeOffset[id] = numEdges;
+        return;
+    }
+
+    if(id < extraEdgesZoneEnd){
+        
+        numEdgesPerVertex++;
+        extraEdgesZoneEnd = 0;
+        numEdgesExtra = 0;
+
+    }
+
+    const int srcVertex          = ((id - extraEdgesZoneEnd) / numEdgesPerVertex) + numEdgesExtra;
+    const int srcVertexEdgeIndex = id - numEdgesPerVertex * srcVertex - numEdgesExtra;
+    ushort destVertex            = srcVertex + 1 + srcVertexEdgeIndex;
+
+    if(srcVertexEdgeIndex == 0) arrayEdgeOffset[srcVertex] = id;
+    if(id == 0) arrayEdgeOffset[numVertices] = numEdges;
+    if(destVertex >= numVertices) destVertex -= numVertices; 
+    
+    uint state                    = (seed << 10) + (id << 10);
+    state                         = xorshift(state);
+    const ushort weight           = (ushort)(((ulong)state * 20) >> 32) + 1;
+    arraydestVertexEdgeWeight[id] = (ushort2) (destVertex, weight);
+}
+// Genera un grafo seguendo le stesse regole dei kernel initGrafo e initGrafo2 ma su una matrice di adiacenza
+kernel void initGrafoMatrice(global uint* restrict edgeWeight, global uint* restrict arrayDist, const uint numVertices,
+                             const uint numCols, const uint seed, int numEdgesPerVertex, int numEdgesExtra){
+
+    const int j = get_global_id(0);
+    const int i = get_global_id(1);
+
+    if(j >= numVertices || i >= numVertices) return;
+    
+    uint weight             = INT_MAX;
+    const uint elementIndex = i * numCols + j;
+
+    if(i < numEdgesExtra) numEdgesPerVertex++;
+   
+    int minJ = i + 1;
+    int maxJ = i + numEdgesPerVertex + 1;
+    
+    /* i e j rappresentano rispettivamente il vertice sorgente e destinazione, dato il vertice i, se ha n archi 
+    (numEdgesPerVertex), i vertici di destinazione sono (i + 1) % numVertices, (i + 2) % numVertices, ..., 
+    (i + n) % numVertices, per evitare l'uso dell'operatore modulo, si calcola l'intervallo dei possibili
+    vertici di destinazione e si gestisce il caso in cui l'intervallo superi numVertices */
+    
+    if(j != i && j >= minJ && j < maxJ){
+        uint state = (seed << 10) + (elementIndex << 10);
+        state      = xorshift(state);
+        weight     = (uint)(((ulong)state * 20) >> 32) + 1;
+    }
+    else if(i != j && maxJ >= numVertices){
+        // Calcola il numero di archi che, superando numVertices, ripartono dal vertice 0
+        int remainingEdgesPerVertex = numEdgesPerVertex - (numVertices - (i + 1));
+        if(j < remainingEdgesPerVertex){
+            uint state = (seed << 10) + (elementIndex << 10);
+            state      = xorshift(state);
+            weight     = (uint)(((ulong)state * 20) >> 32) + 1;
+        }
+    }
+
+    if(i == j) weight = 0;
+    edgeWeight[elementIndex] = weight;
+    arrayDist[elementIndex]  = weight;
+}
+// Inizializza a 0 le matrici dei flag
+kernel void setFlags(global uint* restrict flagIn, global uint* restrict flagOut, const uint numFlagElementsPerRowMul, 
+                     const uint numVertices){
+    
+    const int j         = get_local_id(0);
+    const int i         = get_group_id(0);
+    const int lws       = get_local_size(0);
+    const uint indexRow = i * numFlagElementsPerRowMul;
+
+    for(int col = j; col < numVertices; col += lws){
+        flagIn[indexRow + col]  = 0;
+        flagOut[indexRow + col] = 0; 
+    }
+
+}
+// Per ogni sorgente inizializza la distanza da sé stessa a 0 e imposta il relativo bit in FlagIn
+kernel void INITIALIZE_MULTIPLE_SOURCE(global uint* restrict arrayDist, global uint* restrict arrayFlagIn,
+                                       const uint numVertices, const uint numCols, const uint numFlagElementsPerRowMul){
+
+    const int lid           = get_local_id(0);    
+    const int row           = get_group_id(0);
+    const int lws           = get_local_size(0);
+    const uint indexRowFlag = row * numFlagElementsPerRowMul;
+    const int startRow      = row << 5;
+    int numRowProcess       = 32;
+
+    uint val;
+    
+    if(startRow + numRowProcess > numVertices) numRowProcess = numVertices - startRow;
+    for(int i = 0; i < numRowProcess; i++){ 
+        const uint indexRowDist = (startRow + i) * numCols;
+        for(int col = lid; col < numVertices; col += lws){
+            val = INT_MAX;
+        
+            if(startRow + i == col){ 
+                val = 0;
+                // Imposta l'i-esimo bit a 1
+                const uint mask = 1u << i;   
+                arrayFlagIn[indexRowFlag + col] |= mask;        
+            }
+            arrayDist[indexRowDist + col] = val;                     
+        }
+    }
+}
+// Esegue Bellman-Ford parallelo
+kernel void bellmanFordGPU1(global ushort* restrict srcVertex, global ushort* restrict destVertex,
+                            global ushort* restrict edgeWeight, global uint* restrict edgeOffset, global uint* restrict arrayDist,
+                            global uint* restrict flagIn, global uint* restrict flagOut, local uint* localArrayDist, 
+                            local uint* edgeRange, local uint* nextFlagColumn, local uint* localFlagIn, const uint numVertices,
+                            const uint numCols, const int numFlagsRows, const int numFlagElementsPerRow,
+                            const uint numFlagElementsPerRowMul){
+                            
+    const int groupId = get_group_id(0);
+    const int lid     = get_local_id(0);
+    const int lws     = get_local_size(0);
+
+    // Carica gli offset per i work-item del work-group in local memory
+    if(lid < 2) edgeRange[lid] = edgeOffset[groupId + lid];
+
+    const int limitInf = groupId << 5;
+    
+    int rowLid       = lid & 31;
+    const int row    = lid >> 5;
+    const int totRow = (lws + 31) >> 5;
+    
+    for(int k = 0; k < numFlagsRows; k++){
+        
+        const int rowkGlobal    = k << 5;
+        const uint rowIndexFlag = k * numFlagElementsPerRowMul;
+        
+        /* Carico nella memoria locale leggendo dalla matrice delle distanze i pesi dei cammini che hanno come sorgente
+        (k << 5) + i e come destinazione i vertici di destinazione di cui si occupa il work-group */
+        
+        for(int i = row; i < 32 && rowkGlobal + i < numVertices; i += totRow){
+            
+            if(limitInf + rowLid >= numVertices) break;
+            const int rowILocal                = i << 5;
+            const uint indexGlobal             = (rowkGlobal + i) * numCols + limitInf;
+            localArrayDist[rowILocal + rowLid] = arrayDist[indexGlobal + rowLid];
+
+        }
+        // Si caricano le prime numFlagElementsPerRow colonne dalla matrice dei flag alla memoria locale
+        for(int col = lid; col < numFlagElementsPerRow && col < numVertices; col += lws){
+            localFlagIn[col] = flagIn[rowIndexFlag + col]; 
+        }
+        // Si imposta la prossima colonna da leggere che in questo caso si imposta a 0
+        if(lid == 0) nextFlagColumn[0] = 0;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        
+        // Si recupera dalla memoria locale l'offset per gli archi di questo work-group
+        
+        const uint startOffset  = edgeRange[0];
+        const uint endOffset    = edgeRange[1];
+        uint tmpSourceFlagStart = nextFlagColumn[0];
+
+        // Essendo che nel while ci sono istruzioni barrier tutti i work-item devono fare lo stesso numero di iterazioni
+        const uint endMul = ((endOffset - startOffset + lws - 1) / lws) * lws + startOffset;
+        uint startIndex   = startOffset + lid;
+        
+        while(startIndex < endMul){
+
+            ushort2 destWeight = (ushort2) (0, 0);
+            int indexColLocal  = 0;
+            uint source        = 0;
+            
+            if(startIndex < endOffset){
+                destWeight    = (ushort2) (destVertex[startIndex], edgeWeight[startIndex]);
+                indexColLocal = destWeight.s0 & 31;
+                source        = srcVertex[startIndex];
+            }
+
+            const uint sourceFlagStart = nextFlagColumn[0];
+            uint flag = 0;
+
+            /* Se il valore letto precedentemente è diverso da quello letto in questa iterazione, significa che sono stati 
+            letti nell'iterazione precedente flag che non erano stati caricati in memoria locale, e quindi vengono
+            caricati altri numFlagElementsPerRow, partendo dalla colonna sourceFlagStart */
+
+            if(tmpSourceFlagStart != sourceFlagStart){ 
+                for(int col = lid; col < numFlagElementsPerRow; col += lws){
+                    const int indexColFlagGlobal = col + sourceFlagStart;
+                    if(indexColFlagGlobal < numVertices) localFlagIn[col] = flagIn[rowIndexFlag + indexColFlagGlobal]; 
+                    else break;
+                }
+                tmpSourceFlagStart = sourceFlagStart;
+            }
+            
+            barrier(CLK_LOCAL_MEM_FENCE);
+            
+            /* Si vede se il flag relativo al vertice sorgente dell'arco è caricato nella memoria locale, se non è caricato
+            viene letto il flag dalla memoria globale e infine si scrive su nextFlagColumn, in modo che nella prossima 
+            iterazione contenga il vertice sorgente numericamente più grande, perché nella prossiam iterazione gli archi
+            letti avranno vertici sorgenti >= al valore contenuto in nextFlagColumn, se invece il flag è caricato in memoria
+            locale viene direttamente preso dalla local memory */
+
+            const uint indexColFlagLocal = source - sourceFlagStart;
+            if(startIndex < endOffset && indexColFlagLocal >= numFlagElementsPerRow){
+                flag = flagIn[rowIndexFlag + source];
+                atomic_max(&nextFlagColumn[0], source);
+            }
+            else if(startIndex < endOffset) flag = localFlagIn[indexColFlagLocal];
+           
+            if(flag){
+
+                uint maskWrite = 0;
+                for(int j = 0; j < 32; j++){
+                    const uint mask = 1u << j;
+                    
+                    /* Se il bit j-esimo è impostato a 1 allora il vertice sorgente dell'arco è stato aggiornato, e quindi
+                    rilassiamo i suoi archi */
+                    
+                    if(flag & mask){
+                        const int localElementIndex   = (j << 5) + indexColLocal;
+                        const uint rowOffset          = (rowkGlobal + j) * numCols;
+                        const uint pathWeightToSource = arrayDist[rowOffset + source];
+                        const uint oldDist            = localArrayDist[localElementIndex];
+                        const uint newDist            = pathWeightToSource + destWeight.s1;
+                        
+                        /* Se il peso del cammino che come vertice sorgente rowkGlobal + j fino alla destinazione source
+                        sommato al peso dell'arco (source, destWeight.s0) è inferiore a quello letto nella memoria locale,
+                        allora si aggiorna la memoria locale e globale, e imposta in maskWrite il bit impostato a 1 */
+                        
+                        if(oldDist > newDist){
+                            atomic_min(&arrayDist[rowOffset + destWeight.s0], newDist);
+                            atomic_min(&localArrayDist[localElementIndex], newDist);
+                            maskWrite |= mask;
+                        }
+                    }
+                }
+                /* Se maskWrite è diverso da 0 allora il vertice di destinazione dell'arco è stato modificato e quindi 
+                dobbiamo scrivere su flagOut in modo che questo output possa diventare l'input per l'iterazione 
+                successiva e di conseguenza rilassare gli archi del vertice sorgente destWeight.s0 */
+                if(maskWrite) atomic_or(&flagOut[rowIndexFlag + destWeight.s0], maskWrite);
+            }
+            startIndex += lws;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }    
+}
+// Esegue Bellman-Ford parallelo
+kernel void bellmanFordGPU2(global ushort2* restrict destVertexEdgeWeight, global uint* restrict edgeOffset, 
+                            global uint* restrict arrayDist, global uint* restrict flagIn, global uint* restrict flagOut,
+                            local uint* edgeRange, const uint numVertices, const uint numCols, const uint numFlagElementsPerRowMul,
+                            const int kFlag){
+
+    const int i              = get_group_id(0);
+    const uint rowOffsetFlag = kFlag * numFlagElementsPerRowMul;
+    const uint indexFlag     = rowOffsetFlag + i;
+    const uint flag          = flagIn[indexFlag];
+
+    if(flag == 0) return;
+    
+    const int lid = get_local_id(0);   
+    const int lws = get_local_size(0);
+    ushort2 destWeight;
+
+    if(lid < 2){
+        edgeRange[lid] = edgeOffset[i + lid];
+        if(lid == 0){
+            // Imposta a 0 i bit (flagOut) in comune impostati a 1 nel flag letto dal flagIn e quello del flagOut
+            const uint flagO = flagOut[indexFlag];
+            const uint reverseFlag = ~flag;
+            if((flagO & reverseFlag) != flagO) atomic_and(&flagOut[indexFlag], reverseFlag);
+        }
+    }
+    const uint offsetSrc = kFlag << 5;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    
+    uint startIndex      = edgeRange[0] + lid;
+    const uint endOffset = edgeRange[1];
+    
+    while(startIndex < endOffset){    
+        
+        destWeight              = destVertexEdgeWeight[startIndex];
+        const uint indexFlagOut = rowOffsetFlag + destWeight.s0;
+        
+        uint tmpFlag   = flag;
+        uint maskWrite = 0;
+
+        for(int j = 0; j < 32; j++){
+            const uint mask = 1u << j;
+            
+            /* Se il bit j-esimo è impostato a 1 allora il vertice sorgente dell'arco è stato aggiornato, e quindi
+            rilassiamo i suoi archi */
+            
+            if(flag & mask){
+                const uint srcIdLocale = offsetSrc + j;
+                if(srcIdLocale != destWeight.s0){
+
+                    const uint rowOffset    = srcIdLocale * numCols;
+                    const uint distSrcToI   = arrayDist[rowOffset + i];
+                    const uint newDist      = distSrcToI + destWeight.s1;
+                    const uint elementIndex = rowOffset + destWeight.s0;
+                    const uint oldDist      = arrayDist[elementIndex];
+
+                    if(oldDist > newDist){
+                        atomic_min(&arrayDist[elementIndex], newDist);
+                        maskWrite |= mask;
+                    }
+                }
+            }
+        }
+        if(maskWrite) atomic_or(&flagOut[indexFlagOut], maskWrite);
+        startIndex += lws;
+    }
+}
+kernel void bellmanFordGPU3(global ushort2* restrict destVertexEdgeWeight, global uint* restrict edgeOffset, 
+                            global uint* restrict arrayDist, global uint* restrict flagIn, global uint* restrict flagOut,
+                            const uint numVertices, const uint numCols, const int numFlagsRows,
+                            const uint numFlagElementsPerRowMul){
+
+    const int i   = get_group_id(0);
+    const int lid = get_local_id(0);   
+    const int lws = get_local_size(0);   
+    
+    ushort2 destWeight;
+
+    const uint tmpStartIndex = edgeOffset[i] + lid;
+    const uint endOffset     = edgeOffset[i + 1];
+
+    for(int kFlag = 0; kFlag < numFlagsRows; kFlag++){
+        
+        const uint rowOffsetFlag = kFlag * numFlagElementsPerRowMul;
+        const uint flag          = flagIn[rowOffsetFlag + i];
+        const uint offsetSrc     = kFlag << 5;
+        uint startIndex          = tmpStartIndex;
+
+        if(flag){
+            while(startIndex < endOffset){    
+                
+                destWeight              = destVertexEdgeWeight[startIndex];
+                const uint indexFlagOut = rowOffsetFlag + destWeight.s0;
+                uint maskWrite          = 0;
+
+                for(int j = 0; j < 32; j++){
+                    const uint mask = 1u << j;
+                    
+                    /* Se il bit j-esimo è impostato a 1 allora il vertice sorgente dell'arco è stato aggiornato, e quindi
+                    rilassiamo i suoi archi */
+                    
+                    if(flag & mask){
+                        const uint srcIdLocale = offsetSrc + j;
+                        if(srcIdLocale != destWeight.s0){
+
+                            const uint rowOffset    = srcIdLocale * numCols;
+                            const uint distSrcToI   = arrayDist[rowOffset + i];
+                            const uint newDist      = distSrcToI + destWeight.s1;
+                            const uint elementIndex = rowOffset + destWeight.s0;
+                            const uint oldDist      = arrayDist[elementIndex];
+
+                            if(oldDist > newDist){
+                                atomic_min(&arrayDist[elementIndex], newDist);
+                                maskWrite |= mask;
+                            }
+                        }
+                    }
+                }
+                if(maskWrite) atomic_or(&flagOut[indexFlagOut], maskWrite);
+                startIndex += lws;
+            }
+        }
+    }
+}
+// Resetta il flagOut e vede se c'è almeno un bit del flagIn impostato a 1
+kernel void resetFlagOut1(global uint* restrict flagIn, global uint* restrict flagOut, global uint* restrict continueFlag,
+                          const uint numVertices, const uint numFlagElementsPerRowMul, const int numFlagsRows){
+    
+    const int j   = get_local_id(0);
+    const int i   = get_group_id(1);
+    const int lws = get_local_size(0);
+
+    const uint indexRow = i * numFlagElementsPerRowMul;
+    
+    // Inizializza i flagOut a 0 e vede se esiste almeno un bit del flagIn impostato a 1
+    for(int col = j; col < numVertices; col += lws){
+        const uint indexFlag = indexRow + col;
+        if(flagIn[indexFlag]) atomic_or(&continueFlag[0], 1);
+        flagOut[indexFlag] = 0;
+    }
+}
+// Resetta il flagOut
+kernel void resetFlagOut3(global uint* flagOut, const uint numVertices, const uint numFlagElementsPerRowMul,
+                          const int numFlagsRows){
+    
+    const int j   = get_local_id(0);
+    const int i   = get_group_id(1);
+    const int lws = get_local_size(0);
+
+    const uint indexRow = i * numFlagElementsPerRowMul;
+    
+    // Inizializza i flagOut a 0
+    for(int col = j; col < numVertices; col += lws){
+        flagOut[indexRow + col] = 0;
+    }
+}
+// Aggiorna le distanze utilizzando il vertice k come intermedio
+kernel void floydWarshall(global uint* matDist, const uint numVertices, const uint numCols, const int k){
+
+    const int i           = get_group_id(1);
+    const uint rowIOffset = i * numCols;
+    const uint weightIK   = matDist[rowIOffset + k];
+
+    if(weightIK == INT_MAX) return;
+    
+    const int lws         = get_local_size(0);
+    const int col         = get_local_id(0);
+    const uint rowKOffset = k * numCols;
+
+    for(int j = col; j < numVertices; j += lws){
+        const uint weightKJ = matDist[rowKOffset + j];
+        if(weightKJ != INT_MAX){
+            const uint newDist = weightIK + weightKJ;
+            const uint index   = rowIOffset + j;
+            if(newDist < matDist[index]) matDist[index] = newDist;
+        }
+    }
+}
+// Versione tiled dell'algoritmo Floyd-Warshall parallelo, con uso di local memory
+kernel void floydWarshallPhase1(global uint* matDist, local uint* localMatDist, const uint numVertices, const uint numColsDist,
+                                int blockSize, const int shiftAmount, const int kDiag){
+
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    /* Non è detto che numVertices sia multiplo di blockSize, quindi l'ultimo blocco può avere dimensioni inferiori a 
+    blockSize * blockSize */
+
+    if(end > numVertices) blockSize = blockSize - (end - numVertices);
+    // Carico in local memory la sotto-matrice diagonale
+    for(int row = i; row < blockSize; row += lws1){
+        const uint startIndexGlobal = (start + row) * numColsDist + start;
+        const int startRowLocal     = row << shiftAmount;
+        for(int col = j; col < blockSize; col += lws0){
+            localMatDist[startRowLocal + col] = matDist[startIndexGlobal + col];
+        }
+    }
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for(int k = 0; k < blockSize; k++){
+        int startKRowLocal = k << shiftAmount;
+
+        for(int row = i; row < blockSize; row += lws1){
+
+            const int startIRowLocal = row << shiftAmount;
+            const uint weightIK      = localMatDist[startIRowLocal + k];
+            
+            for(int col = j; col < blockSize; col += lws0){
+                const uint weightKJ = localMatDist[startKRowLocal + col];
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist      = weightIK + weightKJ;
+                    const int indexLocalMat = startIRowLocal + col;
+                    if(newDist < localMatDist[indexLocalMat]) localMatDist[indexLocalMat] = newDist;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE); 
+    }
+
+    // Scrivo nella global memory la sotto-matrice modificata nella local memory
+    for(int row = i; row < blockSize; row += lws1){
+        const uint startIndexGlobal = (start + row) * numColsDist + start;
+        const int startRowLocal     = row << shiftAmount;
+        for(int col = j; col < blockSize; col += lws0){
+            matDist[startIndexGlobal + col] = localMatDist[startRowLocal + col];
+        }
+    }
+}
+
+kernel void floydWarshallPhase2(global uint* matDist, local uint* localMatDist, const uint numVertices, const uint numColsDist,
+                                const int blockSize, const int shiftAmount, const int numGroup, const int kDiag){
+    
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    int blockId    = get_group_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    int blockSizeLocal = blockSize;
+    int blockSizeRow   = blockSize;
+    int blockSizeCol   = blockSize;
+
+    // Gestisce il caso in cui l'ultima sotto-matrice diagonale abbia dimensioni (numero di righe o colonne) inferiori a blockSize
+    if(kDiag == numGroup && end > numVertices) blockSizeLocal = blockSize - (end - numVertices);
+    // Se la sotto-matrice che si sta processando corrisponde a quello del blocco diagonale prendo l'ultima sotto-matrice
+    if(blockId == kDiag) blockId = numGroup;
+
+    const int blockOffset = blockId << shiftAmount;
+    // Gestisce le sotto-matrici dell'ultima riga o colonna, nel caso in cui numVertices non è multiplo di blockSize
+    if(blockOffset + blockSize > numVertices){
+        const int tmpNumColItem = blockSize - ((blockOffset + blockSize) - numVertices);
+        blockSizeRow = tmpNumColItem;
+        blockSizeCol = tmpNumColItem;
+    }
+
+    // Si carica la sotto-matrice della diagonale principale nella memoria locale
+    for(int row = i; row < blockSizeLocal; row += lws1){
+        const uint startIndexGlobal = (start + row) * numColsDist + start;
+        const int startRowLocal     = row << shiftAmount;
+        for(int col = j; col < blockSizeLocal; col += lws0){
+            localMatDist[startRowLocal + col] = matDist[startIndexGlobal + col];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    
+    // Si processano le sotto-matrici che si trovano nella stessa colonna di quella della diagonale principale
+    int startKRowLocal = 0;    
+    for(int k = 0; k < blockSizeLocal; k++){
+        for(int row = i; row < blockSizeRow; row += lws1){
+
+            const uint startIndexGlobal = (blockOffset + row) * numColsDist + start;
+            const uint weightIK         = matDist[startIndexGlobal + k];
+
+            for(int col = j; col < blockSizeLocal; col += lws0){
+                const uint weightKJ = localMatDist[startKRowLocal + col];
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist = weightIK + weightKJ;
+                    if(newDist < matDist[startIndexGlobal + col]) matDist[startIndexGlobal + col] = newDist;
+                }
+            }
+        } 
+        startKRowLocal += blockSize;
+    }
+
+    // Si processano le sotto-matrici che si trovano nella stessa riga di quella della diagonale principale
+    uint startKRowGlobal = start * numColsDist;
+    for(int k = 0; k < blockSizeLocal; k++){
+        for(int row = i; row < blockSizeLocal; row += lws1){
+
+            const int startIRowLocal   = (row << shiftAmount) + k;
+            const uint startIRowGlobal = (row + start) * numColsDist;
+            const uint weightIK        = localMatDist[startIRowLocal];
+            for(int col = j; col < blockSizeCol; col += lws0){
+
+                const int startCol  = blockOffset + col;
+                const uint weightKJ = matDist[startKRowGlobal + startCol];
+
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist = weightIK + weightKJ;
+                    if(newDist < matDist[startIRowGlobal + startCol]) matDist[startIRowGlobal + startCol] = newDist;
+                }
+            }
+        }
+        startKRowGlobal += numColsDist; 
+    }
+}
+
+kernel void floydWarshallPhase4(global uint* matDist, local uint* localMatDistColumn, /*local uint* localMatDistTarget,*/
+                                const uint numVertices, const uint numColsDist, const int blockSize, const int shiftAmount, 
+                                const int numGroup, const int kDiag){
+
+    const int groupRow = get_group_id(1);
+    const int groupCol = get_group_id(0);
+    // Elabora le sotto-matrici che non appartengono alla riga o alla colonna del blocco diagonale
+    if(groupRow == kDiag || groupCol == kDiag) return;
+    
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start     = kDiag << shiftAmount;
+    const int end       = start + blockSize;
+    const int rowOffset = groupRow << shiftAmount;
+    const int colOffset = groupCol << shiftAmount;
+
+    int blockSizeRow   = blockSize;
+    int blockSizeLocal = blockSize;
+    int blockSizeCol   = blockSize;
+
+    // Gestisce l'ultimo blocco diagonale o i blocchi dell'ultima riga delle sotto-matrici quando numVertices non è multiplo di blockSize
+    if(end > numVertices) blockSizeLocal = blockSize - (end - numVertices);
+    else{
+        if(rowOffset + blockSize > numVertices) blockSizeRow = blockSize - ((rowOffset + blockSize) - numVertices);
+        // Gestisce le sotto-matrici dell'ultima colonna di blocchi quando numVertices non è multiplo di blockSize
+        if(colOffset + blockSize > numVertices) blockSizeCol = blockSize - ((colOffset  + blockSize) - numVertices);
+    }
+        
+    /* Carica nella memoria locale la sotto-matrice che si trova nella stessa riga di quella diagonale e nella stessa
+    colonna di quella che sto precessando */
+    
+    int startKRowLocal = i << shiftAmount;
+    int stride         = lws1 << shiftAmount;
+    
+    for(int k = i; k < blockSizeLocal; k += lws1){
+        const uint startIndexRowGlobal = (k + start) * numColsDist + colOffset;
+        for(int col = j; col < blockSizeCol; col += lws0){
+            localMatDistColumn[startKRowLocal + col] = matDist[startIndexRowGlobal + col];
+        }
+        startKRowLocal += stride;
+    }
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for(int row = i; row < blockSizeRow; row += lws1){
+
+        const uint startIRowGlobal       = (row + rowOffset) * numColsDist;
+        const uint startIndexGlobal      = startIRowGlobal + colOffset;
+        const uint startIRowKIndexGlobal = startIRowGlobal + start;
+
+        for(int col = j; col < blockSizeCol; col += lws0){
+
+            uint oldWeightIJ          = matDist[startIndexGlobal + col];
+            const uint tmpOldWeightIJ = oldWeightIJ;
+            startKRowLocal            = col;
+
+            for(int k = 0; k < blockSizeLocal; k++){
+                const uint weightIK = matDist[startIRowKIndexGlobal + k];
+                if(weightIK != INT_MAX){
+
+                    const uint weightKJ = localMatDistColumn[startKRowLocal];
+                    if(weightKJ != INT_MAX){
+                        const uint newDist = weightIK + weightKJ;
+
+                        if(newDist < oldWeightIJ) oldWeightIJ = newDist;
+                    }
+                }
+                startKRowLocal += blockSize;
+            }
+            if(oldWeightIJ != tmpOldWeightIJ) matDist[startIndexGlobal + col] = oldWeightIJ;
+        } 
+    }
+}
+// Versioni tiled dell'algoritmo Floyd-Warshall parallelo, senza uso di local memory
+kernel void floydWarshallPhase1NoLocalMem(global uint* matDist, const uint numVertices, const uint numColsDist, int blockSize,
+                                          const int shiftAmount, const int kDiag){
+    
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    if(end > numVertices) blockSize = blockSize - (end - numVertices);
+
+    for(int k = 0; k < blockSize; k++){
+        const uint startKRowIndexGlobal = (start + k) * numColsDist + start;
+        for(int row = i; row < blockSize; row += lws1){
+
+            const uint startIRowIndexGlobal = (start + row) * numColsDist + start;
+            const uint weightIK             = matDist[startIRowIndexGlobal + k];
+            
+            for(int col = j; col < blockSize; col += lws0){
+
+                const uint weightKJ = matDist[startKRowIndexGlobal + col];
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist        = weightIK + weightKJ;
+                    const uint indexGlobalMat = startIRowIndexGlobal + col;
+                    if(newDist < matDist[indexGlobalMat]) matDist[indexGlobalMat] = newDist;
+                }
+            }
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
+    }
+}
+
+kernel void floydWarshallPhase2NoLocalMem(global uint* matDist, const uint numVertices, const uint numColsDist,
+                                          const int blockSize, const int shiftAmount, const int numGroup, const int kDiag){
+    
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    int blockId    = get_group_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    int blockSizeDiag = blockSize;
+    int blockSizeRow  = blockSize;
+    int blockSizeCol  = blockSize;
+
+    if(kDiag == numGroup && end > numVertices) blockSizeDiag = blockSize - (end - numVertices);
+    if(blockId == kDiag) blockId = numGroup;
+
+    const int blockOffset = blockId << shiftAmount;
+    if(blockOffset + blockSize > numVertices){
+        const int tmpNumColItem = blockSize - ((blockOffset + blockSize) - numVertices);
+        blockSizeRow = tmpNumColItem;
+        blockSizeCol = tmpNumColItem;
+    }
+        
+    for(int k = 0; k < blockSizeDiag; k++){
+        const uint startKRowIndexGlobal = (start + k) * numColsDist + start;
+        for(int row = i; row < blockSizeRow; row += lws1){
+
+            const uint startIndexGlobal = (blockOffset + row) * numColsDist + start;
+            const uint weightIK         = matDist[startIndexGlobal + k];
+
+            for(int col = j; col < blockSizeDiag; col += lws0){
+
+                const uint weightKJ = matDist[startKRowIndexGlobal + col];
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist = weightIK + weightKJ;
+                    if(newDist < matDist[startIndexGlobal + col]) matDist[startIndexGlobal + col] = newDist;
+                }
+            }
+        } 
+    }
+
+    for(int k = 0; k < blockSizeDiag; k++){
+        const uint startKRowGlobal = (k + start) * numColsDist;
+        for(int row = i; row < blockSizeDiag; row += lws1){
+
+            const uint startIRowGlobal = (row + start) * numColsDist;
+            const uint weightIK        = matDist[startIRowGlobal + k + start];
+
+            for(int col = j; col < blockSizeCol; col += lws0){
+
+                const int startCol  = blockOffset + col;
+                const uint weightKJ = matDist[startKRowGlobal + startCol];
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist        = weightIK + weightKJ;
+                    const uint indexGlobalMat = startIRowGlobal + startCol;
+                    if(newDist < matDist[indexGlobalMat]) matDist[indexGlobalMat] = newDist;
+                }
+            }
+        } 
+    }
+}
+
+kernel void floydWarshallPhase4NoLocalMem(global uint* matDist, const uint numVertices, const uint numColsDist,
+                                          const int blockSize, const int shiftAmount, const int numGroup, const int kDiag){
+
+    const int groupRow = get_group_id(1);
+    const int groupCol = get_group_id(0);
+
+    if(groupRow == kDiag || groupCol == kDiag) return;
+    
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start     = kDiag << shiftAmount;
+    const int end       = start + blockSize;
+    const int rowOffset = groupRow << shiftAmount;
+    const int colOffset = groupCol << shiftAmount;
+
+    int blockSizeRow  = blockSize;
+    int blockSizeCol  = blockSize;
+    int subMatrixRows = blockSize;
+
+    if(end > numVertices) subMatrixRows = blockSize - (end - numVertices);
+    else{
+        if(rowOffset + blockSize > numVertices) blockSizeRow = blockSize - ((rowOffset + blockSize) - numVertices);
+        if(colOffset + blockSize > numVertices) blockSizeCol = blockSize - ((colOffset  + blockSize) - numVertices);
+    }
+    
+    for(int k = 0; k < subMatrixRows; k++){
+
+        const uint startKRowIndexGlobal = (k + start) * numColsDist + colOffset;
+
+        for(int row = i; row < blockSizeRow; row += lws1){
+            
+            const uint startIRowGlobal      = (row + rowOffset) * numColsDist;
+            const uint startIRowIndexGlobal = startIRowGlobal + colOffset;
+            const uint weightIK             = matDist[startIRowGlobal + k + start];
+            
+            for(int col = j; col < blockSizeCol; col += lws0){
+                if(weightIK != INT_MAX){
+                    const uint weightKJ = matDist[startKRowIndexGlobal + col];
+
+                    if(weightKJ != INT_MAX){
+                        const uint newDist = weightIK + weightKJ;
+                        if(newDist < matDist[startIRowIndexGlobal + col]) matDist[startIRowIndexGlobal + col] = newDist;
+                    }
+                }
+            }
+        } 
+    }
+}
+
+// Carica nelle variabili private del work-item la sotto-matrice tiled a lui assegnata
+inline void setRegMatDist(global uint* matDist, private uint* tmpMatDistI0J0, private uint* tmpMatDistI0J1,
+                          private uint* tmpMatDistI1J0, private uint* tmpMatDistI1J1, private uint* matDist00,
+                          private uint* matDist01, private uint* matDist10, private uint* matDist11,
+                          const uint startI0RowGlobal, const uint startI1RowGlobal, const int blockSizeRow,
+                          const int blockSizeCol, const int j, const int i){
+    
+    *matDist00 = 0;
+    *matDist01 = 0;
+    *matDist10 = 0;
+    *matDist11 = 0;
+
+    if(i < blockSizeRow && j < blockSizeCol){
+        
+        uint startColIndexGlobal = startI0RowGlobal + j;
+        *matDist00               = matDist[startColIndexGlobal];
+
+        if(j + 1 < blockSizeCol) *matDist01 = matDist[startColIndexGlobal + 1];
+        
+        if(i + 1 < blockSizeRow){
+
+            uint startColIndexGlobal = startI1RowGlobal + j;
+            *matDist10               = matDist[startColIndexGlobal];
+            if(j + 1 < blockSizeCol) *matDist11 = matDist[startColIndexGlobal + 1];
+
+        }
+    }
+
+    *tmpMatDistI0J0 = *matDist00;
+    *tmpMatDistI0J1 = *matDist01;
+    *tmpMatDistI1J0 = *matDist10;
+    *tmpMatDistI1J1 = *matDist11;
+}
+// Aggiorna la matrice delle distanze se sono stati trovati nuovi cammini minimi
+inline void setGlobalMatDist(global uint* matDist, const uint tmpMatDistI0J0, const uint tmpMatDistI0J1,
+                             const uint tmpMatDistI1J0, const uint tmpMatDistI1J1, const uint matDistI0J0,
+                             const uint matDistI0J1, const uint matDistI1J0,  const uint matDistI1J1,
+                             const uint startI0RowGlobal, const uint startI1RowGlobal, const int j){
+
+    if(tmpMatDistI0J0 != matDistI0J0) matDist[startI0RowGlobal + j]     = matDistI0J0;
+    if(tmpMatDistI0J1 != matDistI0J1) matDist[startI0RowGlobal + j + 1] = matDistI0J1;
+    if(tmpMatDistI1J0 != matDistI1J0) matDist[startI1RowGlobal + j]     = matDistI1J0;
+    if(tmpMatDistI1J1 != matDistI1J1) matDist[startI1RowGlobal + j + 1] = matDistI1J1;
+
+}
+// Se si trova un nuovo cammino minimo, si aggiorna la variabile privata del work-item
+inline void relaxRows(global uint* matDist, private uint* matDistIJ0, private uint* matDistIJ1, const uint weightKJ0,
+                      const uint startIRowGlobal, const uint startIndexGlobal, const int blockSizeRow,
+                      const int blockSizeCol, const int i, const int j, const int k){
+
+    if(i < blockSizeRow && j < blockSizeCol){
+        if(weightKJ0 != INT_MAX){
+            const uint weightIK = matDist[startIRowGlobal + k]; 
+            if(weightIK != INT_MAX){
+                const uint newDist = weightIK + weightKJ0;
+                if(newDist < *matDistIJ0) *matDistIJ0 = newDist;
+                if(j + 1 < blockSizeCol){
+                    const uint weightKJ1 = matDist[startIndexGlobal + 1];
+                    if(weightKJ1 != INT_MAX){
+                        const uint newDist = weightIK + weightKJ1;
+                        if(newDist < *matDistIJ1) *matDistIJ1 = newDist;
+                    }
+                }
+            }
+        }
+        else if(j + 1 < blockSizeCol){
+            const uint weightIK = matDist[startIRowGlobal + k]; 
+            if(weightIK != INT_MAX){
+                const uint weightKJ1 = matDist[startIndexGlobal + 1];
+                if(weightKJ1 != INT_MAX){
+                    const uint newDist = weightIK + weightKJ1;
+                    if(newDist < *matDistIJ1) *matDistIJ1 = newDist;
+                }
+            }
+        }
+    }
+}
+/* Versioni tiled dell'algoritmo Floyd-Warshall parallelo, senza uso di local memory e con singoli work-item che gestiscono
+una mini-tiled */
+kernel void floydWarshallPhase1NoLocalMem2(global uint* matDist, const uint numVertices, const uint numColsDist, int blockSize,
+                                           const int shiftAmount, const int kDiag){
+    
+    const int j = get_local_id(0) << 1;
+    const int i = get_local_id(1) << 1;
+
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    if(end > numVertices) blockSize = blockSize - (end - numVertices);
+    
+    uint startKRowIndexGlobal = start * numColsDist + start;
+
+    for(int k = 0; k < blockSize; k++){
+        
+        for(int row = 0; row < 2; row++){
+            const int rowGlobal = row + i;
+            if(rowGlobal < blockSize){
+                const uint startIRowIndexGlobal = (start + rowGlobal) * numColsDist + start;
+                const uint weightIK             = matDist[startIRowIndexGlobal + k];
+                if(weightIK != INT_MAX){
+                    for(int col = 0; col < 2; col++){
+                        const int colGlobal = col + j;
+                        if(colGlobal < blockSize){
+                            const uint weightKJ = matDist[startKRowIndexGlobal + colGlobal];
+                            if(weightKJ != INT_MAX){
+                                const uint newDist          = weightIK + weightKJ;
+                                const uint startIndexGlobal = startIRowIndexGlobal + colGlobal;
+                                if(newDist < matDist[startIndexGlobal]) matDist[startIndexGlobal] = newDist;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        startKRowIndexGlobal += numColsDist;
+        barrier(CLK_GLOBAL_MEM_FENCE);
+    }
+}
+kernel void floydWarshallPhase2NoLocalMem2(global uint* matDist, const uint numVertices, const uint numColsDist,
+                                           const int blockSize, const int shiftAmount, const int numGroup, const int kDiag){
+    
+    const int j     = get_local_id(0) << 1;
+    const int i     = get_local_id(1) << 1;
+    int blockId     = get_group_id(1);
+    const int lws0  = get_local_size(0);
+    const int lws1  = get_local_size(1);
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    int blockSizeDiag = blockSize;
+    int blockSizeRow  = blockSize;
+    int blockSizeCol  = blockSize;
+
+    if(kDiag == numGroup && end > numVertices) blockSizeDiag = blockSize - (end - numVertices);
+    if(blockId == kDiag) blockId = numGroup;
+
+    const int blockOffset = blockId << shiftAmount;
+    if(blockOffset + blockSize > numVertices){
+        const int tmpNumColItem = blockSize - ((blockOffset + blockSize) - numVertices);
+        blockSizeRow = tmpNumColItem;
+        blockSizeCol = tmpNumColItem;
+    }
+
+    uint tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0, matDistI0J1, matDistI1J0, matDistI1J1;
+
+    const uint startI0RowGlobal = (blockOffset + i) * numColsDist + start;
+    const uint startI1RowGlobal = startI0RowGlobal + numColsDist;
+    uint startKRowIndexGlobal   = start * numColsDist + start + j;
+
+    setRegMatDist(matDist, &tmpMatDistI0J0, &tmpMatDistI0J1, &tmpMatDistI1J0, &tmpMatDistI1J1, &matDistI0J0, &matDistI0J1,
+                  &matDistI1J0, &matDistI1J1, startI0RowGlobal, startI1RowGlobal, blockSizeRow, blockSizeDiag, j, i);
+
+    for(int k = 0; k < blockSizeDiag; k++){
+                  
+        const uint weightKJ0 = matDist[startKRowIndexGlobal];
+        
+        relaxRows(matDist, &matDistI0J0, &matDistI0J1, weightKJ0, startI0RowGlobal, startKRowIndexGlobal, blockSizeRow,
+                  blockSizeDiag, i, j, k);
+        relaxRows(matDist, &matDistI1J0, &matDistI1J1, weightKJ0, startI1RowGlobal, startKRowIndexGlobal, blockSizeRow,
+                  blockSizeDiag, i + 1, j, k);
+
+        startKRowIndexGlobal += numColsDist;
+
+    }
+    setGlobalMatDist(matDist, tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0,
+                     matDistI0J1, matDistI1J0,  matDistI1J1, startI0RowGlobal, startI1RowGlobal, j);
+
+    const uint start2I0RowGlobal = (start + i) * numColsDist;
+    const uint start2I1RowGlobal = start2I0RowGlobal + numColsDist;
+
+    setRegMatDist(matDist, &tmpMatDistI0J0, &tmpMatDistI0J1, &tmpMatDistI1J0, &tmpMatDistI1J1, &matDistI0J0, &matDistI0J1,
+                  &matDistI1J0, &matDistI1J1, start2I0RowGlobal + blockOffset, start2I1RowGlobal + blockOffset, blockSizeDiag,
+                  blockSizeCol, j, i);
+
+    const uint start2I0IndexGlobal = start2I0RowGlobal + start;
+    const uint start2I1IndexGlobal = start2I1RowGlobal + start;
+    startKRowIndexGlobal           = start * numColsDist + blockOffset + j;
+
+    for(int k = 0; k < blockSizeDiag; k++){
+        
+        const uint weightKJ0 = matDist[startKRowIndexGlobal];
+        
+        relaxRows(matDist, &matDistI0J0, &matDistI0J1, weightKJ0, start2I0IndexGlobal, startKRowIndexGlobal, blockSizeDiag,
+                  blockSizeCol, i, j, k);
+        relaxRows(matDist, &matDistI1J0, &matDistI1J1, weightKJ0, start2I1IndexGlobal, startKRowIndexGlobal, blockSizeDiag,
+                  blockSizeCol, i + 1, j, k);
+
+        startKRowIndexGlobal += numColsDist;
+    }
+    setGlobalMatDist(matDist, tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0, matDistI0J1,
+                     matDistI1J0, matDistI1J1, start2I0RowGlobal, start2I1RowGlobal, j + blockOffset);
+}
+
+kernel void floydWarshallPhase4NoLocalMem2(global uint* matDist, const uint numVertices, const uint numColsDist,
+                                           const int blockSize, const int shiftAmount, const int numGroup, const int kDiag){
+
+    const int groupRow = get_group_id(1);
+    const int groupCol = get_group_id(0);
+
+    if(groupRow == kDiag || groupCol == kDiag) return;
+    
+    const int j    = get_local_id(0) << 1;
+    const int i    = get_local_id(1) << 1;
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start     = kDiag << shiftAmount;
+    const int end       = start + blockSize;
+    const int rowOffset = groupRow << shiftAmount;
+    const int colOffset = groupCol << shiftAmount;
+
+    int blockSizeRow  = blockSize;
+    int blockSizeCol  = blockSize;
+    int subMatrixRows = blockSize;
+
+    if(end > numVertices) subMatrixRows = blockSize - (end - numVertices);
+    else{
+        if(rowOffset + blockSize > numVertices) blockSizeRow = blockSize - ((rowOffset + blockSize) - numVertices);        
+        if(colOffset + blockSize > numVertices) blockSizeCol = blockSize - ((colOffset  + blockSize) - numVertices);
+    }
+
+    uint tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0, matDistI0J1, matDistI1J0, matDistI1J1;
+
+    const uint startI0RowGlobal = (rowOffset + i) * numColsDist;
+    const uint startI1RowGlobal = startI0RowGlobal + numColsDist;
+
+    setRegMatDist(matDist, &tmpMatDistI0J0, &tmpMatDistI0J1, &tmpMatDistI1J0, &tmpMatDistI1J1, &matDistI0J0, &matDistI0J1,
+                  &matDistI1J0, &matDistI1J1, startI0RowGlobal + colOffset, startI1RowGlobal + colOffset, blockSizeRow,
+                  blockSizeCol, j, i);
+
+    uint startKRowIndexGlobal = start * numColsDist + colOffset + j;
+    for(int k = 0; k < subMatrixRows; k++){
+
+        const uint weightKJ = matDist[startKRowIndexGlobal];
+
+        relaxRows(matDist, &matDistI0J0, &matDistI0J1, weightKJ, startI0RowGlobal + start, startKRowIndexGlobal,
+                    blockSizeRow, blockSizeCol, i, j, k);
+        relaxRows(matDist, &matDistI1J0, &matDistI1J1, weightKJ, startI1RowGlobal + start, startKRowIndexGlobal,
+                    blockSizeRow, blockSizeCol, i + 1, j, k);
+
+        startKRowIndexGlobal += numColsDist;
+    }
+    setGlobalMatDist(matDist, tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0, matDistI0J1,
+                     matDistI1J0, matDistI1J1, startI0RowGlobal, startI1RowGlobal, j + colOffset);
+}
+// Ordina gli archi di ciascun vertice sorgente in ordine crescente in base al vertice di destinazione
+kernel void orderByDestVertex(global ushort2* restrict destVertexEdgeWeight, global uint* restrict edgeOffset,
+                              local ushort2* localDestVertexWeight, local uint* inc, const int numIterations){
+
+    const int lid       = get_local_id(0);
+    const int row       = get_local_id(1);
+    const int lws0      = get_local_size(0);
+    const int lws1      = get_local_size(1);
+    const int srcVertex = get_group_id(0);
+    
+    // Recupero l'offset iniziale e finale per gli archi del vertice srcVertex
+    const uint start   = edgeOffset[srcVertex];
+    const uint endEdge = edgeOffset[srcVertex + 1];
+    
+    const int lws      = lws0 * lws1;
+    const int indexRow = row * lws0;
+    const int localId  = indexRow + lid;
+
+    if(localId == 0) inc[0] = 0;
+
+    // Calcolo quanti archi dovrà leggere il singolo work-item
+    const int numEdge               = endEdge - start;
+    const int totElemForWorkItem    = numEdge / lws;
+    const int numElementMulLws      = totElemForWorkItem * lws;
+    const int indexEndElementMulLws = start + numElementMulLws;
+
+    ushort2 destWeight;
+    uint startEdge    = start + indexRow;
+    uint tmpStartEdge = startEdge;
+
+    const int maxElementLocal = lws0 * lws0;
+
+    while(startEdge < indexEndElementMulLws){
+        // Carico gli archi letti (vertice di destinazione, peso) nella local memory        
+        for(int i = row; i < lws0 && startEdge < indexEndElementMulLws; i += lws1){
+            destWeight                            = destVertexEdgeWeight[startEdge + lid];
+            localDestVertexWeight[i * lws0 + lid] = destWeight;
+            startEdge                             += lws;
+        }
+        // Calcolo il numero di archi che sono stati letti e caricati nella local memory
+        int numElementProccess = (startEdge - indexRow) - (tmpStartEdge - indexRow);
+        if(startEdge > indexEndElementMulLws) numElementProccess = indexEndElementMulLws - (tmpStartEdge - indexRow);
+        // Calcolo il numero di righe che devo leggere dalla local memory
+        const int numRow = numElementProccess / lws0;
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        // Ordino i vertici di destinazione presenti in ciascuna riga (ogni riga ha lws0 vertici di destinazione)
+        if(row == 0){
+            for(int k = lid; k < numRow; k += lws0){
+                const int indexLocalRow = k * lws0;
+                // Uso l'algoritmo Insertion-Sort
+                for(int i = 1; i < lws0; i++){
+                    int j = i - 1;
+                
+                    destWeight = localDestVertexWeight[indexLocalRow + i];
+                    while(j >= 0 && localDestVertexWeight[indexLocalRow + j].s0 > destWeight.s0){
+                        localDestVertexWeight[indexLocalRow + j + 1] = localDestVertexWeight[indexLocalRow + j];
+                        j--;
+                    }
+                    
+                    localDestVertexWeight[indexLocalRow + j + 1] = destWeight;    
+                }
+            }
+        }
+        // Si calcola il numero di elementi che sono stati letti e caricati nella local memory
+        
+        uint val    = lws0;
+        int tmpRow  = row;
+        int tmpLws1 = lws1;
+        int tmpLws0 = lws0;
+        int tmpLid  = lid;
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for(int k = 0; k < numIterations; k++){
+            // Si raddoppia il numero di elementi di quello che sarà il nuovo array ordinato fondendolo con due array ordinati
+            uint precVal = val;
+            val          = val << 1;
+
+            /* Per certi valori di precVal molti work-item appartenenti a righe diverse non vengono utilizzati, questo mi 
+            permette di fare, che se ho poche coppie di array da ordinare allora quello che si fa e che i work-item si 
+            dividono il lavoro non più su coppie di array da ordinare ma sugli elementi del secondo array */   
+
+            if(numElementProccess / precVal < lws1){
+                // Si calcolano i nuovi id di riga, il numero di righe, e il lid del work-item
+                tmpRow  = localId / precVal;
+                tmpLws1 = lws / precVal;     
+                tmpLid  = localId % precVal;
+                
+                if(tmpLws1 == 0) tmpLws1 = 1;
+                if(precVal <= lws) tmpLws0 = precVal;
+                else tmpLws0 = lws; 
+                
+            }
+            // Si va a calcolare il numero di righe (coppie di array da ordinare)
+            int rowTotLocalMul = ((numElementProccess / val + tmpLws1 - 1) / tmpLws1) * tmpLws1;
+            if(rowTotLocalMul == 0 && precVal < numElementProccess) rowTotLocalMul = 1;
+
+            const long incElement = val * tmpLws1;
+            long minIndex         = val * tmpRow;
+            long startIndex       = minIndex + precVal + tmpLid;
+            long maxIndex         = minIndex + val;
+            
+            for(int rowLocal = tmpRow; rowLocal < rowTotLocalMul; rowLocal += tmpLws1){
+                // Si usa nuovamente l'algoritmo di Insertion-Sort
+                for(long i = startIndex; i < maxIndex; i += tmpLws0){
+                    long j = i - 1 - tmpLid;
+                    int countInc = 0;
+
+                    if(i < numElementProccess) destWeight = localDestVertexWeight[i];
+
+                    /* Essendo che nella modifica della local memory ho bisogno di una barrier, allora devo fare in modo
+                    che tutti i work-item eseguano lo stesso numero di iterazioni, quindi l'idea era quella prendendo l'id 
+                    originale del work-item ed è 0 e allo stesso tempo quando ha finito di scorrere l'array per trovare la
+                    posizione corretta per il vertice di destinazione letto, incrementa di 1 in modo atomico la variabile
+                    inc[0] (local memory) e quando questa raggiunge il valore lws1 significa che tutti i work-item hanno
+                    trovato la posizone corretta */          
+                    
+                    while(inc[0] != lws1){
+                        barrier(CLK_LOCAL_MEM_FENCE);
+                        if(j >= minIndex && i < numElementProccess && localDestVertexWeight[j].s0 > destWeight.s0){
+                            localDestVertexWeight[j + 1 + tmpLid] = localDestVertexWeight[j];
+                            j--;
+                        }
+                        else if(lid == 0 && countInc == 0){
+                            atomic_add(&inc[0], 1);
+                            countInc = 1;
+                        }
+                        barrier(CLK_LOCAL_MEM_FENCE);
+                    }
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                    if(i < numElementProccess) localDestVertexWeight[j + 1 + tmpLid] = destWeight;
+                    if(localId == 0) inc[0] = 0;
+                    barrier(CLK_LOCAL_MEM_FENCE);
+                }
+                startIndex += incElement;
+                minIndex   += incElement;
+                maxIndex   += incElement;
+            }
+        }
+        
+        // Carica gli archi ordinati per vertice di destinazione dalla local memory alla global memory
+        for(int i = row; tmpStartEdge < startEdge; i += lws1){
+            destVertexEdgeWeight[tmpStartEdge + lid] = localDestVertexWeight[i * lws0 + lid];
+            tmpStartEdge += lws;
+        }
+    }
+
+    int startElement = maxElementLocal;
+    
+    /* Se numElementMulLws = n * lws allora abbiamo altre n / (lws0 * lws0 * 2) coppie di array da ordinare. Anche in questo
+    caso si usa l'algoritmo Insertion-Sort essendo che numElementMulLws >= di lws stavolta ci basta che il work-item con
+    localId = 0 (ovvero lid == 0 && row == 0) abbia trovato la posizione esatta e inizializza inc[0] a 1 */
+
+    while(startElement < numElementMulLws){
+        
+        long elementIndex = startElement + localId + start;
+        destWeight        = destVertexEdgeWeight[elementIndex];
+        long startLwsRead = startElement - 1 - localId + start;
+        int countLws      = maxElementLocal;
+
+        barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
+        
+        while(inc[0] != 1){
+            
+            /* Se ho confrontati già maxElementLocal, allora devo caricare nella local memory altri lws0 * lws0 elementi 
+            che mi serviranno per confrontarli con gli altri elementi che il work-item deve ordinare */
+            
+            if(countLws == maxElementLocal){
+                int index = localId;
+                for(int k = 0; k < lws0 && startLwsRead >= start; k += lws1){
+                    localDestVertexWeight[index] = destVertexEdgeWeight[startLwsRead];
+                    startLwsRead                 -= lws;     
+                    index                        += lws;
+                }
+                countLws = 0;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if(localDestVertexWeight[countLws].s0 > destWeight.s0){
+                destVertexEdgeWeight[elementIndex] = localDestVertexWeight[countLws];
+                elementIndex--;
+                if(elementIndex == start) inc[0] = 1;
+            }
+            else if(localId == 0) inc[0] = 1;
+            
+            countLws++;
+            barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
+        
+        }
+        
+        barrier(CLK_LOCAL_MEM_FENCE);
+        destVertexEdgeWeight[elementIndex] = destWeight;
+        if(localId == 0) inc[0] = 0;
+        startElement += lws;
+            
+    }
+    // Carico nella local memory tutti gli altri archi che non ho letto, questo succede solo se numEdge non è multiplo di lws
+    const int start2 = numEdge - numElementMulLws; 
+    
+    if(localId < start2) localDestVertexWeight[localId] = destVertexEdgeWeight[indexEndElementMulLws + localId];
+    
+    barrier(CLK_LOCAL_MEM_FENCE);
+    
+    /* Solo il work-item con localId == 0 (ovvero lid == 0 && row == 0) ordinerà questo ultimo array di archi, sempre
+    usando l'algortimo di Insertion-Sort, e dopo l'ordinamento carica l'array ordinato nella global memory */
+    
+    if(localId == 0){
+        for(uint i = 1; i < start2; i++){
+            destWeight = localDestVertexWeight[i];
+            int j = i - 1;
+
+            while(j >= 0 && localDestVertexWeight[j].s0 > destWeight.s0){
+                localDestVertexWeight[j + 1] = localDestVertexWeight[j];
+                j--;
+            }
+
+            localDestVertexWeight[j + 1] = destWeight;
+        }
+        for(int i = 0; i < start2; i++){
+            destVertexEdgeWeight[indexEndElementMulLws + i] = localDestVertexWeight[i];
+        }
+    }
+
+    const int i       = numElementMulLws + localId;
+    int countLws      = maxElementLocal;
+    long elementIndex = start + i;
+    long startLwsRead = numElementMulLws + ((long)start) - 1 - localId;
+
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    
+    /* Qua si fanno le stesse operazioni che si sono fatte prima per ordinare gli n array (Se numElementMulLws = n * lws)
+    solo che adesso dobbiamo ordinare l'ultimo array e infine scrivere il vertice di destinazione nella global memory */
+    
+    if(i < numEdge) destWeight = destVertexEdgeWeight[elementIndex];
+    
+    while(inc[0] != 1){
+        if(countLws == maxElementLocal){
+            int index = localId;
+            for(int k = 0; k < lws0 && startLwsRead >= (long)start; k += lws1){
+                localDestVertexWeight[index] = destVertexEdgeWeight[startLwsRead];
+                startLwsRead                 -= lws;     
+                index                        += lws;
+            }
+            
+            countLws = 0;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if(i < numEdge && localDestVertexWeight[countLws].s0 > destWeight.s0){
+            destVertexEdgeWeight[elementIndex] = localDestVertexWeight[countLws];
+            elementIndex--;
+            if(elementIndex == (long)start) inc[0] = 1;
+        }
+        else if(localId == 0) inc[0] = 1;
+        countLws++;
+        barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
+    }
+    
+    if(i < numEdge) destVertexEdgeWeight[elementIndex] = destWeight;
+    
+}
+// Ordina gli archi per gruppi di vertici di destinazione 
+kernel void orderGroupDestVert(global ushort* restrict destVertexIn, global ushort* restrict edgeWeightIn, 
+                               global uint* restrict edgeOffsetIn, global ushort* restrict srcVertexOut, 
+                               global ushort* restrict destVertexOut, global ushort* restrict edgeWeightOut,
+                               global uint* restrict edgeOffsetOut, global uint* restrict edgeOffsetOutTmp, 
+                               local uint* localDestGroupEdgeOffset, local uint* localVertexEdgeOffset, const uint numVertices,
+                               const uint numEdges, const int numLocalDestGroup, const int numLocalVertex, const int numGroup){
+
+    const int lid   = get_local_id(0);
+    const int lws   = get_local_size(0);
+    int elementRead = lid;
+    int srcVertex   = 0;
+    int localCol    = 0;
+
+    // Carica nella memoria locale gli offset iniziali dei gruppi
+    for(int col = lid; col < numLocalDestGroup; col += lws){
+        localDestGroupEdgeOffset[col] = edgeOffsetOut[col];
+    }
+    // Carica nella memoria globale gli offset iniziali dei gruppi che non possono essere caricati in quella locale
+    if(numLocalDestGroup < numGroup){
+        for(int col = lid + numLocalDestGroup; col < numGroup; col += lws){
+            edgeOffsetOutTmp[col] = edgeOffsetOut[col];
+        }
+    }
+    // Carica nella memoria locale gli offset finali dei vertici i-esimi
+    for(int col = lid; col < numLocalVertex; col += lws){
+        localVertexEdgeOffset[col] = edgeOffsetIn[col + 1];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    
+    while(srcVertex < numVertices){
+        if(elementRead < numEdges){
+            // Recupera l'offset del vertice srcVertex
+            const uint end = localVertexEdgeOffset[localCol];
+            
+            while(elementRead < end){
+                // Recupera il vertice di destinazione e determina il gruppo al quale appartiene 
+                ushort dest     = destVertexIn[elementRead];
+                uint index      = 0;
+                const int group = dest >> 5;
+                
+                /* Se l'offset del gruppo è stato caricato in local memory, viene eseguito un incremento atomico dell'offset
+                e il valore precedente viene assegnato a index, sennò fa la stessa operazione ma sulla memoria globale */
+                
+                if(group < numLocalDestGroup) index = atomic_add(&localDestGroupEdgeOffset[group], 1);
+                else index = atomic_add(&edgeOffsetOutTmp[group], 1);
+                
+                destVertexOut[index] = dest;
+                srcVertexOut[index]  = srcVertex;
+                edgeWeightOut[index] = edgeWeightIn[elementRead];
+
+                elementRead += lws;
+            }
+        }
+        srcVertex++;
+        localCol++;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        
+        /* Se abbiamo letto già tutti gli offset dei vertici sorgenti che sono stati caricati nella memoria locale, vengono 
+        caricati tutti gli altri offset sempre rispettando il numero massimo di elementi che possono essere caricati nella 
+        memoria locale */
+        
+        if(localCol == numLocalVertex){
+            localCol = 0;
+            for(int col = lid; col < numLocalVertex && col + srcVertex < numVertices; col += lws){
+                localVertexEdgeOffset[col] = edgeOffsetIn[col + 1 + srcVertex];
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }
+}

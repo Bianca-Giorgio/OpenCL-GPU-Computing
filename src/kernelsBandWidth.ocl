@@ -1,0 +1,984 @@
+kernel void bellmanFordGPU1(global ushort* restrict srcVertex, global ushort* restrict destVertex,
+                            global ushort* restrict edgeWeight, global uint* restrict edgeOffset, global uint* restrict arrayDist,
+                            global uint* restrict flagIn, global uint* restrict flagOut, local uint* localArrayDist, 
+                            local uint* edgeRange, local uint* nextFlagColumn, local uint* localFlagIn, const uint numVertices,
+                            const uint numCols, const int numFlagsRows, const int numFlagElementsPerRow,
+                            const uint numFlagElementsPerRowMul, global uint* restrict counterOpGlobal,
+                            const uint numColsCounter, const int itera){
+                            
+    const int groupId = get_group_id(0);
+    const int lid     = get_local_id(0);
+    const int lws     = get_local_size(0);
+    uint counter = 0;
+    if(lid < 2){
+        edgeRange[lid] = edgeOffset[groupId + lid];
+        counter++;
+    }
+    const int limitInf = groupId << 5;
+    
+    int rowLid       = lid & 31;
+    const int row    = lid >> 5;
+    const int totRow = (lws + 31) >> 5;
+    
+    for(int k = 0; k < numFlagsRows; k++){
+        
+        const int rowkGlobal    = k << 5;
+        const uint rowIndexFlag = k * numFlagElementsPerRowMul;
+        
+        for(int i = row; i < 32 && rowkGlobal + i < numVertices; i += totRow){
+            
+            const int rowILocal                = i << 5;
+            const uint indexGlobal             = (rowkGlobal + i) * numCols + limitInf;
+            localArrayDist[rowILocal + rowLid] = arrayDist[indexGlobal + rowLid];
+            counter++;
+
+        }
+        for(int col = lid; col < numFlagElementsPerRow && col < numVertices; col += lws){
+            localFlagIn[col] = flagIn[rowIndexFlag + col]; 
+            counter++;
+        }
+        if(lid == 0) nextFlagColumn[0] = 0;
+        barrier(CLK_LOCAL_MEM_FENCE);
+                
+        const uint startOffset  = edgeRange[0];
+        const uint endOffset    = edgeRange[1];
+        uint tmpSourceFlagStart = nextFlagColumn[0];
+
+        const uint endMul = ((endOffset - startOffset + lws - 1) / lws) * lws + startOffset;
+        uint startIndex   = startOffset + lid;
+        
+        while(startIndex < endMul){
+
+            ushort2 destWeight = (ushort2) (0, 0);
+            int indexColLocal  = 0;
+            uint source        = 0;
+            
+            if(startIndex < endOffset){
+                destWeight    = (ushort2) (destVertex[startIndex], edgeWeight[startIndex]);
+                indexColLocal = destWeight.s0 & 31;
+                source        = srcVertex[startIndex];
+                counter++;
+            }
+
+            const uint sourceFlagStart = nextFlagColumn[0];
+            uint flag = 0;
+
+            if(tmpSourceFlagStart != sourceFlagStart){ 
+                for(int col = lid; col < numFlagElementsPerRow; col += lws){
+                    const int indexColFlagGlobal = col + sourceFlagStart;
+                    if(indexColFlagGlobal < numVertices){
+                        localFlagIn[col] = flagIn[rowIndexFlag + indexColFlagGlobal]; 
+                        counter++;
+                    }
+                    else break;
+                }
+                tmpSourceFlagStart = sourceFlagStart;
+            }
+            
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            const uint indexColFlagLocal = source - sourceFlagStart;
+            if(startIndex < endOffset && indexColFlagLocal >= numFlagElementsPerRow){
+                flag = flagIn[rowIndexFlag + source];
+                atomic_max(&nextFlagColumn[0], source);
+                counter++;
+            }
+            else if(startIndex < endOffset) flag = localFlagIn[indexColFlagLocal];
+           
+            if(flag){
+
+                uint maskWrite = 0;
+                for(int j = 0; j < 32; j++){
+                    const uint mask = 1u << j;
+                    
+                    if(flag & mask){
+                        const int localElementIndex   = (j << 5) + indexColLocal;
+                        const uint rowOffset          = (rowkGlobal + j) * numCols;
+                        const uint pathWeightToSource = arrayDist[rowOffset + source];
+                        const uint oldDist            = localArrayDist[localElementIndex];
+                        const uint newDist            = pathWeightToSource  + destWeight.s1;
+                        counter++;
+                        if(oldDist > newDist){
+                            atomic_min(&arrayDist[rowOffset + destWeight.s0], newDist);
+                            atomic_min(&localArrayDist[localElementIndex], newDist);
+                            maskWrite |= mask;
+                            counter++;
+                        }
+                    }
+                }
+                if(maskWrite){
+                    atomic_or(&flagOut[rowIndexFlag + destWeight.s0], maskWrite);
+                    counter++;
+                }
+            }
+            startIndex += lws;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+    }    
+    if(itera == 1) counterOpGlobal[groupId * numColsCounter + lid] = counter;
+    else counterOpGlobal[groupId * numColsCounter + lid] += counter;
+}
+kernel void bellmanFordGPU2(global ushort2* restrict destVertexEdgeWeight, global uint* restrict edgeOffset, 
+                            global uint* restrict arrayDist, global uint* restrict flagIn, global uint* restrict flagOut,
+                            local uint* edgeRange, const uint numVertices, const uint numCols, const uint numFlagElementsPerRowMul,
+                            const int kFlag, global uint* restrict counterOpGlobal, const uint numColsCounter, const int itera){
+
+    const int i              = get_group_id(0);
+    const uint rowOffsetFlag = kFlag * numFlagElementsPerRowMul;
+    const uint indexFlag     = rowOffsetFlag + i;
+    const uint flag          = flagIn[indexFlag];
+    const int lid            = get_local_id(0);  
+
+    if(flag == 0){
+        if(itera == 0) counterOpGlobal[i * numColsCounter + lid] = 1;
+        else counterOpGlobal[i * numColsCounter + lid] += 1;
+        return;
+    }
+
+    uint counter  = 1;
+    const int lws = get_local_size(0);
+    ushort2 destWeight;
+
+    if(lid < 2){
+        edgeRange[lid] = edgeOffset[i + lid];
+        counter++;
+        if(lid == 0){
+            const uint flagO       = flagOut[indexFlag];
+            const uint reverseFlag = ~flag;
+            if((flagO & reverseFlag) != flagO){
+                atomic_and(&flagOut[indexFlag], reverseFlag);
+                counter++;
+            }
+            counter++;
+        }
+    }
+
+    const uint offsetSrc = kFlag << 5;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    
+    uint startIndex      = edgeRange[0] + lid;
+    const uint endOffset = edgeRange[1];
+    
+    while(startIndex < endOffset){    
+        
+        destWeight              = destVertexEdgeWeight[startIndex];
+        const uint indexFlagOut = rowOffsetFlag + destWeight.s0;
+        counter++;
+        
+        uint tmpFlag   = flag;
+        uint maskWrite = 0;
+
+        for(int j = 0; j < 32; j++){
+            const uint mask = 1u << j;
+            
+            if(flag & mask){
+                const uint srcIdLocale = offsetSrc + j;
+                if(srcIdLocale != destWeight.s0){
+
+                    const uint rowOffset    = srcIdLocale * numCols;
+                    const uint distSrcToI   = arrayDist[rowOffset + i];
+                    const uint newDist      = distSrcToI + destWeight.s1;
+                    const uint elementIndex = rowOffset + destWeight.s0;
+                    const uint oldDist      = arrayDist[elementIndex];
+                    counter                 += 2;
+                    if(oldDist > newDist){
+                        atomic_min(&arrayDist[elementIndex], newDist);
+                        counter++;
+                        maskWrite |= mask;
+                    }
+                }
+            }
+        }
+        if(maskWrite){
+            atomic_or(&flagOut[indexFlagOut], maskWrite);
+            counter++;
+        }
+        startIndex += lws;
+    }
+    if(itera == 0 && kFlag == 0) counterOpGlobal[i * numColsCounter + lid] = counter;
+    else counterOpGlobal[i * numColsCounter + lid] += counter;
+}
+kernel void bellmanFordGPU3(global ushort2* restrict destVertexEdgeWeight, global uint* restrict edgeOffset, 
+                            global uint* restrict arrayDist, global uint* restrict flagIn, global uint* restrict flagOut,
+                            const uint numVertices, const uint numCols, const int numFlagsRows,
+                            const uint numFlagElementsPerRowMul, global uint* restrict counterOpGlobal,
+                            const uint numColsCounter, const int itera){
+
+    const int i   = get_group_id(0);
+    const int lid = get_local_id(0);   
+    const int lws = get_local_size(0);   
+    
+    ushort2 destWeight;
+    uint counter = 2;
+    const uint tmpStartIndex = edgeOffset[i] + lid;
+    const uint endOffset     = edgeOffset[i + 1];
+
+    for(int kFlag = 0; kFlag < numFlagsRows; kFlag++){
+        
+        const uint rowOffsetFlag = kFlag * numFlagElementsPerRowMul;
+        const uint flag          = flagIn[rowOffsetFlag + i];
+        const uint offsetSrc     = kFlag << 5;
+        uint startIndex          = tmpStartIndex;
+        counter++;
+
+        if(flag){
+            while(startIndex < endOffset){    
+                
+                destWeight              = destVertexEdgeWeight[startIndex];
+                const uint indexFlagOut = rowOffsetFlag + destWeight.s0;
+                uint maskWrite          = 0;
+                counter++;
+                for(int j = 0; j < 32; j++){
+                    const uint mask = 1u << j;
+                    
+                    if(flag & mask){
+                        const uint srcIdLocale = offsetSrc + j;
+                        if(srcIdLocale != destWeight.s0){
+
+                            const uint rowOffset    = srcIdLocale * numCols;
+                            const uint distSrcToI   = arrayDist[rowOffset + i];
+                            const uint newDist      = distSrcToI + destWeight.s1;
+                            const uint elementIndex = rowOffset + destWeight.s0;
+                            const uint oldDist      = arrayDist[elementIndex];
+                            counter += 2;
+                            if(oldDist > newDist){
+                                atomic_min(&arrayDist[elementIndex], newDist);
+                                counter++;
+                                maskWrite |= mask;
+                            }
+                        }
+                    }
+                }
+                if(maskWrite){
+                    atomic_or(&flagOut[indexFlagOut], maskWrite);
+                    counter++;
+                }
+                startIndex += lws;
+            }
+        }
+    }
+    if(itera == 0) counterOpGlobal[i * numColsCounter + lid] = counter;
+    else counterOpGlobal[i * numColsCounter + lid] += counter;
+}
+
+
+
+
+kernel void floydWarshall(global uint* restrict matDist, const uint numVertices, const uint numColsMatDist, const int k,
+                          global uint* restrict counterOpGlobal, const uint numColsCounter){
+    
+    const int i           = get_group_id(1);
+    const uint rowIOffset = i * numColsMatDist;
+    const uint weightIK   = matDist[rowIOffset + k];
+    const int col         = get_local_id(0);
+    uint counter          = 1;
+    
+    if(weightIK == INT_MAX){
+        if(k == 0) counterOpGlobal[i * numColsCounter + col] = counter;
+        else counterOpGlobal[i * numColsCounter + col] += counter;
+        return;
+    }
+    
+    const int lws = get_local_size(0);
+    const uint rowKOffset = k * numColsMatDist;
+    for(int j = col; j < numVertices; j += lws){
+        const uint weightKJ = matDist[rowKOffset + j];
+        counter++;
+        if(weightKJ != INT_MAX){
+            const uint newDist = weightIK + weightKJ;
+            const uint index = rowIOffset + j;
+            if(newDist < matDist[index]){
+                matDist[index] = newDist;
+                counter++;
+            }
+            counter++;
+        }
+    }
+    if(k == 0) counterOpGlobal[i * numColsCounter + col] = counter;
+    else counterOpGlobal[i * numColsCounter + col] += counter;
+}
+
+
+kernel void floydWarshallPhase1(global uint* matDist, local uint* localMatDist, const uint numVertices, const uint numColsDist,
+                                int blockSize, const int shiftAmount, const int kDiag, global uint* restrict counterOpGlobal,
+                                const uint numColsCounter){
+
+    const int j     = get_local_id(0);
+    const int i     = get_local_id(1);
+    const int lws0  = get_local_size(0);
+    const int lws1  = get_local_size(1);
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+    uint counter    = 0;
+    if(end > numVertices) blockSize = blockSize - (end - numVertices);
+    for(int row = i; row < blockSize; row += lws1){
+        const uint startIndexGlobal = (start + row) * numColsDist + start;
+        const int startRowLocal     = row << shiftAmount;
+        for(int col = j; col < blockSize; col += lws0){
+            localMatDist[startRowLocal + col] = matDist[startIndexGlobal + col];
+            counter++;
+        }
+    }
+
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for(int k = 0; k < blockSize; k++){
+        int startKRowLocal = k << shiftAmount;
+
+        for(int row = i; row < blockSize; row += lws1){
+
+            const int startIRowLocal = row << shiftAmount;
+            const uint weightIK      = localMatDist[startIRowLocal + k];
+            
+            for(int col = j; col < blockSize; col += lws0){
+                const uint weightKJ = localMatDist[startKRowLocal + col];
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist      = weightIK + weightKJ;
+                    const int indexLocalMat = startIRowLocal + col;
+                    if(newDist < localMatDist[indexLocalMat]) localMatDist[indexLocalMat] = newDist;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE); 
+    }
+
+    for(int row = i; row < blockSize; row += lws1){
+        const uint startIndexGlobal = (start + row) * numColsDist + start;
+        const int startRowLocal     = row << shiftAmount;
+        for(int col = j; col < blockSize; col += lws0){
+            matDist[startIndexGlobal + col] = localMatDist[startRowLocal + col];
+            counter++;
+        }
+    }
+    if(kDiag == 0) counterOpGlobal[i * lws0 + j] = counter;
+    else counterOpGlobal[i * lws0 + j] += counter;
+}
+
+kernel void floydWarshallPhase2(global uint* matDist, local uint* localMatDist, const uint numVertices, const uint numColsDist,
+                                const int blockSize, const int shiftAmount, const int numGroup, const int kDiag,
+                                global uint* restrict counterOpGlobal, const uint numColsCounter){
+
+    const int j     = get_local_id(0);
+    const int i     = get_local_id(1);
+    int blockId     = get_group_id(1);
+    const int lws0  = get_local_size(0);
+    const int lws1  = get_local_size(1);
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    int blockSizeLocal = blockSize;
+    int blockSizeRow   = blockSize;
+    int blockSizeCol   = blockSize;
+    uint counter        = 0;
+
+    if(kDiag == numGroup && end > numVertices) blockSizeLocal = blockSize - (end - numVertices);
+    if(blockId == kDiag) blockId = numGroup;
+
+    const int blockOffset = blockId << shiftAmount;
+    if(blockOffset + blockSize > numVertices){
+        const int tmpNumColItem = blockSize - ((blockOffset + blockSize) - numVertices);
+        blockSizeRow = tmpNumColItem;
+        blockSizeCol = tmpNumColItem;
+    }
+
+    for(int row = i; row < blockSizeLocal; row += lws1){
+        const uint startIndexGlobal = (start + row) * numColsDist + start;
+        const int startRowLocal     = row << shiftAmount;
+        for(int col = j; col < blockSizeLocal; col += lws0){
+            localMatDist[startRowLocal + col] = matDist[startIndexGlobal + col];
+            counter++;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    
+    int startKRowLocal = 0;    
+    for(int k = 0; k < blockSizeLocal; k++){
+        for(int row = i; row < blockSizeRow; row += lws1){
+            const uint startIndexGlobal = (blockOffset + row) * numColsDist + start;
+            const uint weightIK = matDist[startIndexGlobal + k];
+            counter++;
+            for(int col = j; col < blockSizeLocal; col += lws0){
+                const uint weightKJ = localMatDist[startKRowLocal + col];
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist = weightIK + weightKJ;
+                    if(newDist < matDist[startIndexGlobal + col]){
+                        matDist[startIndexGlobal + col] = newDist;
+                        counter++;
+                    }
+                    counter++;
+                }
+            }
+        } 
+        startKRowLocal += blockSize;
+    }
+
+    uint startKRowGlobal = start * numColsDist;
+    for(int k = 0; k < blockSizeLocal; k++){
+        for(int row = i; row < blockSizeLocal; row += lws1){
+            const int startIRowLocal   = (row << shiftAmount) + k;
+            const uint startIRowGlobal = (row + start) * numColsDist;
+            const uint weightIK = localMatDist[startIRowLocal];
+            for(int col = j; col < blockSizeCol; col += lws0){
+                const int startCol = blockOffset + col;
+                const uint weightKJ = matDist[startKRowGlobal + startCol];
+                counter++;
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist = weightIK + weightKJ;
+                    if(newDist < matDist[startIRowGlobal + startCol]){
+                        matDist[startIRowGlobal + startCol] = newDist;
+                        counter++;
+                    }
+                    counter++;
+                }
+            }
+        }
+        startKRowGlobal += numColsDist; 
+    }
+    if(kDiag == 0) counterOpGlobal[blockId * numColsCounter + i * lws0 + j] = counter;
+    else counterOpGlobal[blockId * numColsCounter + i * lws0 + j] += counter;
+}
+
+kernel void floydWarshallPhase4(global uint* matDist, local uint* localMatDistColumn, const uint numVertices,
+                                const uint numColsDist, const int blockSize, const int shiftAmount, 
+                                const int numGroup, const int kDiag, global uint* restrict counterOpGlobal,
+                                const uint numColsCounter){
+
+    const int groupRow = get_group_id(1);
+    const int groupCol = get_group_id(0);
+    
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    if(kDiag == 0 && groupRow > 0) counterOpGlobal[(groupRow * (numGroup + 1) + groupCol) * numColsCounter + i * lws0 + j] = 0;
+    if(groupRow == kDiag || groupCol == kDiag) return;
+
+    const int start     = kDiag << shiftAmount;
+    const int end       = start + blockSize;
+    const int rowOffset = groupRow << shiftAmount;
+    const int colOffset = groupCol << shiftAmount;
+
+    int blockSizeRow   = blockSize;
+    int blockSizeLocal = blockSize;
+    int blockSizeCol   = blockSize;
+    uint counter       = 0;
+
+    if(end > numVertices) blockSizeLocal = blockSize - (end - numVertices);
+    else{
+        if(rowOffset + blockSize > numVertices) blockSizeRow = blockSize - ((rowOffset + blockSize) - numVertices);
+        if(colOffset + blockSize > numVertices) blockSizeCol = blockSize - ((colOffset  + blockSize) - numVertices);
+    }
+        
+    int startKRowLocal = i << shiftAmount;
+    int stride         = lws1 << shiftAmount;
+
+    for(int k = i; k < blockSizeLocal; k += lws1){
+        const uint startIndexRowGlobal = (k + start) * numColsDist + colOffset;
+        for(int col = j; col < blockSizeCol; col += lws0){
+            localMatDistColumn[startKRowLocal + col] = matDist[startIndexRowGlobal + col];
+            counter++;
+        }
+        startKRowLocal += stride;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for(int row = i; row < blockSizeRow; row += lws1){
+        const uint startIRowGlobal       = (row + rowOffset) * numColsDist;
+        const uint startIndexGlobal      = startIRowGlobal + colOffset;
+        const uint startIRowKIndexGlobal = startIRowGlobal + start;
+        for(int col = j; col < blockSizeCol; col += lws0){
+
+            uint oldWeightIJ          = matDist[startIndexGlobal + col];
+            const uint tmpOldWeightIJ = oldWeightIJ;
+            startKRowLocal            = col;
+
+            counter++;
+            for(int k = 0; k < blockSizeLocal; k++){
+                const uint weightIK = matDist[startIRowKIndexGlobal + k];
+                counter++;
+                if(weightIK != INT_MAX){
+
+                    const uint weightKJ = localMatDistColumn[startKRowLocal];
+                    if(weightKJ != INT_MAX){
+                        const uint newDist = weightIK + weightKJ;
+                        if(newDist < oldWeightIJ) oldWeightIJ = newDist;
+                    }
+                }
+                startKRowLocal += blockSize;
+            }
+            if(oldWeightIJ != tmpOldWeightIJ){
+                matDist[startIndexGlobal + col] = oldWeightIJ;
+                counter++;
+            }
+        } 
+    }
+    counterOpGlobal[(groupRow * (numGroup + 1) + groupCol) * numColsCounter + i * lws0 + j] += counter;
+}
+
+
+kernel void floydWarshallPhase1NoLocalMem(global uint* matDist, const uint numVertices, const uint numColsDist, int blockSize,
+                                          const int shiftAmount, const int kDiag, global uint* restrict counterOpGlobal,
+                                          const uint numColsCounter){
+    
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+    uint counter    = 0;
+    
+    if(end > numVertices) blockSize = blockSize - (end - numVertices);
+
+    for(int k = 0; k < blockSize; k++){
+        const uint startKRowIndexGlobal = (start + k) * numColsDist + start;
+        for(int row = i; row < blockSize; row += lws1){
+
+            const uint startIRowIndexGlobal = (start + row) * numColsDist + start;
+            const uint weightIK             = matDist[startIRowIndexGlobal + k];
+            counter++;
+            for(int col = j; col < blockSize; col += lws0){
+                const uint weightKJ = matDist[startKRowIndexGlobal + col];
+                counter++;
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist        = weightIK + weightKJ;
+                    const uint indexGlobalMat = startIRowIndexGlobal + col;
+                    if(newDist < matDist[indexGlobalMat]){
+                        matDist[indexGlobalMat] = newDist;
+                        counter++;
+                    }
+                    counter++;
+                }
+            }
+        }
+        barrier(CLK_GLOBAL_MEM_FENCE);
+    }
+    
+    if(kDiag == 0) counterOpGlobal[i * lws0 + j] = counter;
+    else counterOpGlobal[i * lws0 + j] += counter;
+}
+
+kernel void floydWarshallPhase2NoLocalMem(global uint* matDist, const uint numVertices, const uint numColsDist,
+                                          const int blockSize, const int shiftAmount, const int numGroup, const int kDiag,
+                                          global uint* restrict counterOpGlobal, const uint numColsCounter){
+    
+    const int j    = get_local_id(0);
+    const int i    = get_local_id(1);
+    int blockId    = get_group_id(1);
+    const int lws0 = get_local_size(0);
+    const int lws1 = get_local_size(1);
+
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    int blockSizeDiag  = blockSize;
+    int blockSizeRow   = blockSize;
+    int blockSizeCol   = blockSize;
+    uint counter       = 0;
+
+    if(kDiag == numGroup && end > numVertices) blockSizeDiag = blockSize - (end - numVertices);
+    if(blockId == kDiag) blockId = numGroup;
+
+    const int blockOffset = blockId << shiftAmount;
+    if(blockOffset + blockSize > numVertices){
+        const int tmpNumColItem = blockSize - ((blockOffset + blockSize) - numVertices);
+        blockSizeRow = tmpNumColItem;
+        blockSizeCol = tmpNumColItem;
+    }
+        
+    for(int k = 0; k < blockSizeDiag; k++){
+        const uint startKRowIndexGlobal = (start + k) * numColsDist + start;
+        for(int row = i; row < blockSizeRow; row += lws1){
+            const uint startIndexGlobal = (blockOffset + row) * numColsDist + start;
+            const uint weightIK         = matDist[startIndexGlobal + k];
+            counter++;
+            for(int col = j; col < blockSizeDiag; col += lws0){
+                const uint weightKJ = matDist[startKRowIndexGlobal + col];
+                counter++;
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist = weightIK + weightKJ;
+                    if(newDist < matDist[startIndexGlobal + col]){
+                        matDist[startIndexGlobal + col] = newDist;
+                        counter++;
+                    }
+                    counter++;
+                }
+            }
+        } 
+    }
+
+    for(int k = 0; k < blockSizeDiag; k++){
+        const uint startKRowGlobal = (k + start) * numColsDist;
+        for(int row = i; row < blockSizeDiag; row += lws1){
+
+            const uint startIRowGlobal = (row + start) * numColsDist;
+            const uint weightIK        = matDist[startIRowGlobal + k + start];
+            counter++;
+
+            for(int col = j; col < blockSizeCol; col += lws0){
+
+                const int startCol  = blockOffset + col;
+                const uint weightKJ = matDist[startKRowGlobal + startCol];
+                counter++;
+
+                if(weightIK != INT_MAX && weightKJ != INT_MAX){
+                    const uint newDist        = weightIK + weightKJ;
+                    const uint indexGlobalMat = startIRowGlobal + startCol;
+                    if(newDist < matDist[indexGlobalMat]){
+                        matDist[indexGlobalMat] = newDist;
+                        counter++;
+                    }
+                    counter++;
+                }
+            }
+        } 
+    }
+    if(kDiag == 0) counterOpGlobal[blockId * numColsCounter + i * lws0 + j] = counter;
+    else counterOpGlobal[blockId * numColsCounter + i * lws0 + j] += counter;
+}
+
+kernel void floydWarshallPhase4NoLocalMem(global uint* matDist, const uint numVertices, const uint numColsDist,
+                                          const int blockSize, const int shiftAmount, const int numGroup, const int kDiag,
+                                          global uint* restrict counterOpGlobal, const uint numColsCounter){
+
+    const int groupRow = get_group_id(1);
+    const int groupCol = get_group_id(0);
+    const int j        = get_local_id(0);
+    const int i        = get_local_id(1);
+    const int lws0     = get_local_size(0);
+    const int lws1     = get_local_size(1);
+
+    if(kDiag == 0 && groupRow > 0) counterOpGlobal[(groupRow * (numGroup + 1) + groupCol) * numColsCounter + i * lws0 + j] = 0;
+    if(groupRow == kDiag || groupCol == kDiag) return;
+
+    const int start     = kDiag << shiftAmount;
+    const int end       = start + blockSize;
+    const int rowOffset = groupRow << shiftAmount;
+    const int colOffset = groupCol << shiftAmount;
+
+    int blockSizeRow  = blockSize;
+    int blockSizeCol  = blockSize;
+    int subMatrixRows = blockSize;
+    uint counter      = 0;
+
+    if(end > numVertices) subMatrixRows = blockSize - (end - numVertices);
+    else{
+        if(rowOffset + blockSize > numVertices) blockSizeRow = blockSize - ((rowOffset + blockSize) - numVertices);
+        if(colOffset + blockSize > numVertices) blockSizeCol = blockSize - ((colOffset  + blockSize) - numVertices);
+    }    
+    
+    for(int k = 0; k < subMatrixRows; k++){
+
+        const uint startKRowIndexGlobal = (k + start) * numColsDist + colOffset;
+
+        for(int row = i; row < blockSizeRow; row += lws1){
+            
+            const uint startIRowGlobal      = (row + rowOffset) * numColsDist;
+            const uint startIRowIndexGlobal = startIRowGlobal + colOffset;
+            const uint weightIK             = matDist[startIRowGlobal + k + start];
+            counter++;
+            for(int col = j; col < blockSizeCol; col += lws0){
+                if(weightIK != INT_MAX){
+                    const uint weightKJ = matDist[startKRowIndexGlobal + col];
+                    counter++;
+                    if(weightKJ != INT_MAX){
+                        const uint newDist = weightIK + weightKJ;
+                        if(newDist < matDist[startIRowIndexGlobal + col]){
+                            matDist[startIRowIndexGlobal + col] = newDist;
+                            counter++;
+                        }
+                        counter++;
+                    }
+                }
+            }
+        } 
+    }
+    counterOpGlobal[(groupRow * (numGroup + 1) + groupCol) * numColsCounter + i * lws0 + j] += counter;
+}
+
+
+inline void setRegMatDist(global uint* matDist, private uint* tmpMatDistI0J0, private uint* tmpMatDistI0J1,
+                          private uint* tmpMatDistI1J0, private uint* tmpMatDistI1J1, private uint* matDist00,
+                          private uint* matDist01, private uint* matDist10, private uint* matDist11,
+                          const uint startI0RowGlobal, const uint startI1RowGlobal, const int blockSizeRow,
+                          const int blockSizeCol, const int j, const int i, private uint* counter){
+    
+    *matDist00 = 0;
+    *matDist01 = 0;
+    *matDist10 = 0;
+    *matDist11 = 0;
+
+    if(i < blockSizeRow && j < blockSizeCol){
+        
+        uint startColIndexGlobal = startI0RowGlobal + j;
+        *matDist00               = matDist[startColIndexGlobal];
+        *counter                 = *counter + 1;
+
+        if(j + 1 < blockSizeCol){
+            *matDist01 = matDist[startColIndexGlobal + 1];
+            *counter   = *counter + 1;
+        }
+        
+        if(i + 1 < blockSizeRow){
+
+            uint startColIndexGlobal = startI1RowGlobal + j;
+            *matDist10               = matDist[startColIndexGlobal];
+            *counter                 = *counter + 1;
+
+            if(j + 1 < blockSizeCol){
+                *matDist11 = matDist[startColIndexGlobal + 1];
+                *counter   = *counter + 1;
+            }
+        }
+    }
+
+    *tmpMatDistI0J0 = *matDist00;
+    *tmpMatDistI0J1 = *matDist01;
+    *tmpMatDistI1J0 = *matDist10;
+    *tmpMatDistI1J1 = *matDist11;
+}
+inline void setGlobalMatDist(global uint* matDist, const uint tmpMatDistI0J0, const uint tmpMatDistI0J1,
+                             const uint tmpMatDistI1J0, const uint tmpMatDistI1J1, const uint matDistI0J0,
+                             const uint matDistI0J1, const uint matDistI1J0,  const uint matDistI1J1,
+                             const uint startI0RowGlobal, const uint startI1RowGlobal, const int j, private uint* counter){
+
+    if(tmpMatDistI0J0 != matDistI0J0){
+        matDist[startI0RowGlobal + j] = matDistI0J0;
+        *counter                      = *counter + 1;
+    }
+    if(tmpMatDistI0J1 != matDistI0J1){
+        matDist[startI0RowGlobal + j + 1] = matDistI0J1;
+        *counter                          = *counter + 1;
+    }
+    if(tmpMatDistI1J0 != matDistI1J0){
+        matDist[startI1RowGlobal + j] = matDistI1J0;
+        *counter                      = *counter + 1;
+    }
+    if(tmpMatDistI1J1 != matDistI1J1){
+        matDist[startI1RowGlobal + j + 1] = matDistI1J1;
+        *counter                          = *counter + 1;
+    }
+}
+inline void relaxRows(global uint* matDist, private uint* matDistIJ0, private uint* matDistIJ1, const uint weightKJ0,
+                      const uint startIRowGlobal, const uint startIndexGlobal, const int blockSizeRow,
+                      const int blockSizeCol, const int i, const int j, const int k, private uint* counter){
+
+    if(i < blockSizeRow && j < blockSizeCol){
+        if(weightKJ0 != INT_MAX){
+            const uint weightIK = matDist[startIRowGlobal + k]; 
+            if(weightIK != INT_MAX){
+                const uint newDist = weightIK + weightKJ0;
+                if(newDist < *matDistIJ0) *matDistIJ0 = newDist;
+                if(j + 1 < blockSizeCol){
+                    const uint weightKJ1 = matDist[startIndexGlobal + 1];
+                    if(weightKJ1 != INT_MAX){
+                        const uint newDist = weightIK + weightKJ1;
+                        if(newDist < *matDistIJ1) *matDistIJ1 = newDist;
+                    }
+                }
+            }
+        }
+        else if(j + 1 < blockSizeCol){
+            const uint weightIK = matDist[startIRowGlobal + k]; 
+            if(weightIK != INT_MAX){
+                const uint weightKJ1 = matDist[startIndexGlobal + 1];
+                if(weightKJ1 != INT_MAX){
+                    const uint newDist = weightIK + weightKJ1;
+                    if(newDist < *matDistIJ1) *matDistIJ1 = newDist;
+                }
+            }
+        }
+    }
+}
+kernel void floydWarshallPhase1NoLocalMem2(global uint* matDist, const uint numVertices, const uint numColsDist, int blockSize,
+                                           const int shiftAmount, const int kDiag, global uint* restrict counterOpGlobal,
+                                           const uint numColsCounter){
+    
+    const int j = get_local_id(0) << 1;
+    const int i = get_local_id(1) << 1;
+
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    uint counter = 0;
+
+    if(end > numVertices) blockSize = blockSize - (end - numVertices);
+    
+    uint startKRowIndexGlobal = start * numColsDist + start;
+
+    for(int k = 0; k < blockSize; k++){
+        
+        for(int row = 0; row < 2; row++){
+            const int rowGlobal = row + i;
+            if(rowGlobal < blockSize){
+
+                const uint startIRowIndexGlobal = (start + rowGlobal) * numColsDist + start;
+                const uint weightIK             = matDist[startIRowIndexGlobal + k];
+                counter++;
+
+                if(weightIK != INT_MAX){
+                    for(int col = 0; col < 2; col++){
+                        const int colGlobal = col + j;
+                        if(colGlobal < blockSize){
+                            const uint weightKJ = matDist[startKRowIndexGlobal + colGlobal];
+                            counter++;
+                            if(weightKJ != INT_MAX){
+
+                                const uint newDist          = weightIK + weightKJ;
+                                const uint startIndexGlobal = startIRowIndexGlobal + colGlobal;
+                                if(newDist < matDist[startIndexGlobal]){
+                                    matDist[startIndexGlobal] = newDist;
+                                    counter++;
+                                }
+                                counter++;
+
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        startKRowIndexGlobal += numColsDist;
+        barrier(CLK_GLOBAL_MEM_FENCE);
+    }
+
+    if(kDiag == 0) counterOpGlobal[i * get_local_size(0) + j] = counter;
+    else counterOpGlobal[i * get_local_size(0) + j] += counter;
+}
+kernel void floydWarshallPhase2NoLocalMem2(global uint* matDist, const uint numVertices, const uint numColsDist,
+                                           const int blockSize, const int shiftAmount, const int numGroup, const int kDiag,
+                                           global uint* restrict counterOpGlobal, const uint numColsCounter){
+    
+    const int j     = get_local_id(0) << 1;
+    const int i     = get_local_id(1) << 1;
+    int blockId     = get_group_id(1);
+    const int lws0  = get_local_size(0);
+    const int lws1  = get_local_size(1);
+    const int start = kDiag << shiftAmount;
+    const int end   = start + blockSize;
+
+    int blockSizeDiag = blockSize;
+    int blockSizeRow  = blockSize;
+    int blockSizeCol  = blockSize;
+    uint counter      = 0;
+
+    if(kDiag == numGroup && end > numVertices) blockSizeDiag = blockSize - (end - numVertices);
+    if(blockId == kDiag) blockId = numGroup;
+
+    const int blockOffset = blockId << shiftAmount;
+    if(blockOffset + blockSize > numVertices){
+        const int tmpNumColItem = blockSize - ((blockOffset + blockSize) - numVertices);
+        blockSizeRow = tmpNumColItem;
+        blockSizeCol = tmpNumColItem;
+    }
+
+    uint tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0, matDistI0J1, matDistI1J0, matDistI1J1;
+
+    const uint startI0RowGlobal = (blockOffset + i) * numColsDist + start;
+    const uint startI1RowGlobal = startI0RowGlobal + numColsDist;
+    uint startKRowIndexGlobal   = start * numColsDist + start + j;
+
+    setRegMatDist(matDist, &tmpMatDistI0J0, &tmpMatDistI0J1, &tmpMatDistI1J0, &tmpMatDistI1J1, &matDistI0J0, &matDistI0J1,
+                  &matDistI1J0, &matDistI1J1, startI0RowGlobal, startI1RowGlobal, blockSizeRow, blockSizeDiag, j, i, &counter);
+
+    for(int k = 0; k < blockSizeDiag; k++){
+                  
+        const uint weightKJ0 = matDist[startKRowIndexGlobal];
+        counter++;
+        relaxRows(matDist, &matDistI0J0, &matDistI0J1, weightKJ0, startI0RowGlobal, startKRowIndexGlobal, blockSizeRow,
+                  blockSizeDiag, i, j, k, &counter);
+        relaxRows(matDist, &matDistI1J0, &matDistI1J1, weightKJ0, startI1RowGlobal, startKRowIndexGlobal, blockSizeRow,
+                  blockSizeDiag, i + 1, j, k, &counter);
+
+        startKRowIndexGlobal += numColsDist;
+
+    }
+    setGlobalMatDist(matDist, tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0,
+                     matDistI0J1, matDistI1J0,  matDistI1J1, startI0RowGlobal, startI1RowGlobal, j, &counter);
+
+    const uint start2I0RowGlobal = (start + i) * numColsDist;
+    const uint start2I1RowGlobal = start2I0RowGlobal + numColsDist;
+
+    setRegMatDist(matDist, &tmpMatDistI0J0, &tmpMatDistI0J1, &tmpMatDistI1J0, &tmpMatDistI1J1, &matDistI0J0, &matDistI0J1,
+                  &matDistI1J0, &matDistI1J1, start2I0RowGlobal + blockOffset, start2I1RowGlobal + blockOffset, blockSizeDiag,
+                  blockSizeCol, j, i, &counter);
+
+    const uint start2I0IndexGlobal = start2I0RowGlobal + start;
+    const uint start2I1IndexGlobal = start2I1RowGlobal + start;
+    startKRowIndexGlobal           = start * numColsDist + blockOffset + j;
+
+    for(int k = 0; k < blockSizeDiag; k++){
+        
+        const uint weightKJ0 = matDist[startKRowIndexGlobal];
+        counter++;
+        relaxRows(matDist, &matDistI0J0, &matDistI0J1, weightKJ0, start2I0IndexGlobal, startKRowIndexGlobal, blockSizeDiag,
+                  blockSizeCol, i, j, k, &counter);
+        relaxRows(matDist, &matDistI1J0, &matDistI1J1, weightKJ0, start2I1IndexGlobal, startKRowIndexGlobal, blockSizeDiag,
+                  blockSizeCol, i + 1, j, k, &counter);
+
+        startKRowIndexGlobal += numColsDist;
+
+    }
+    setGlobalMatDist(matDist, tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0, matDistI0J1,
+                     matDistI1J0, matDistI1J1, start2I0RowGlobal, start2I1RowGlobal, j + blockOffset, &counter);
+    if(kDiag == 0) counterOpGlobal[blockId * numColsCounter + i * lws0 + j] = counter;
+    else counterOpGlobal[blockId * numColsCounter + i * lws0 + j] += counter;
+}
+
+kernel void floydWarshallPhase4NoLocalMem2(global uint* matDist, const uint numVertices, const uint numColsDist,
+                                           const int blockSize, const int shiftAmount, const int numGroup, const int kDiag,
+                                           global uint* restrict counterOpGlobal, const uint numColsCounter){
+
+    const int groupRow = get_group_id(1);
+    const int groupCol = get_group_id(0);
+    const int j        = get_local_id(0) << 1;
+    const int i        = get_local_id(1) << 1;
+    const int lws0     = get_local_size(0);
+    const int lws1     = get_local_size(1);
+
+    if(kDiag == 0 && groupRow > 0) counterOpGlobal[(groupRow * (numGroup + 1) + groupCol) * numColsCounter + i * lws0 + j] = 0;
+    if(groupRow == kDiag || groupCol == kDiag) return;
+
+    const int start     = kDiag << shiftAmount;
+    const int end       = start + blockSize;
+    const int rowOffset = groupRow << shiftAmount;
+    const int colOffset = groupCol << shiftAmount;
+
+    int blockSizeRow  = blockSize;
+    int blockSizeCol  = blockSize;
+    int subMatrixRows = blockSize;
+    uint counter      = 0;
+
+    if(end > numVertices) subMatrixRows = blockSize - (end - numVertices);
+    else{
+        if(rowOffset + blockSize > numVertices) blockSizeRow = blockSize - ((rowOffset + blockSize) - numVertices);        
+        if(colOffset + blockSize > numVertices) blockSizeCol = blockSize - ((colOffset  + blockSize) - numVertices);
+    }
+    
+    uint tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0, matDistI0J1, matDistI1J0, matDistI1J1;
+
+    const uint startI0RowGlobal = (rowOffset + i) * numColsDist;
+    const uint startI1RowGlobal = startI0RowGlobal + numColsDist;
+
+    setRegMatDist(matDist, &tmpMatDistI0J0, &tmpMatDistI0J1, &tmpMatDistI1J0, &tmpMatDistI1J1, &matDistI0J0, &matDistI0J1,
+                  &matDistI1J0, &matDistI1J1, startI0RowGlobal + colOffset, startI1RowGlobal + colOffset, blockSizeRow,
+                  blockSizeCol, j, i, &counter);
+
+    uint startKRowIndexGlobal = start * numColsDist + colOffset + j;
+    for(int k = 0; k < subMatrixRows; k++){
+
+        const uint weightKJ = matDist[startKRowIndexGlobal];
+        counter++;
+        relaxRows(matDist, &matDistI0J0, &matDistI0J1, weightKJ, startI0RowGlobal + start, startKRowIndexGlobal,
+                    blockSizeRow, blockSizeCol, i, j, k, &counter);
+        relaxRows(matDist, &matDistI1J0, &matDistI1J1, weightKJ, startI1RowGlobal + start, startKRowIndexGlobal,
+                    blockSizeRow, blockSizeCol, i + 1, j, k, &counter);
+
+        startKRowIndexGlobal += numColsDist;
+
+    }
+    setGlobalMatDist(matDist, tmpMatDistI0J0, tmpMatDistI0J1, tmpMatDistI1J0, tmpMatDistI1J1, matDistI0J0, matDistI0J1,
+                     matDistI1J0, matDistI1J1, startI0RowGlobal, startI1RowGlobal, j + colOffset, &counter);
+    counterOpGlobal[(groupRow * (numGroup + 1) + groupCol) * numColsCounter + i * lws0 + j] += counter;
+}
